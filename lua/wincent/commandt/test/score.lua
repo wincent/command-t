@@ -115,6 +115,36 @@ describe('score.c against an exhaustive alignment oracle', function()
     expect(heap_library.commandt_test_allocation_count()).to_be(1)
   end)
 
+  it('uses the inline rightmost buffer at 128 bytes and falls back to heap beyond it', function()
+    local query_128 = string.rep('a', 128)
+    local expected_128 = (1 + 1.3 * 127) / 128
+    expect(score(default_library, query_128, query_128)).to_be_close_to(expected_128)
+    expect(default_library.commandt_test_allocation_count()).to_be(0)
+
+    local query_129 = string.rep('a', 129)
+    local expected_129 = (1 + 1.3 * 128) / 129
+    expect(score(default_library, query_129, query_129)).to_be_close_to(expected_129)
+    expect(default_library.commandt_test_allocation_count()).to_be(1)
+
+    local long_candidate = string.rep('x', 2000) .. query_129
+    local base = (1 / #long_candidate + 1 / #query_129) / 2
+    local expected_long = base * (0.75 / 2000 + 1.3 * 128)
+    expect(score(default_library, long_candidate, query_129)).to_be_close_to(expected_long)
+    expect(default_library.commandt_test_allocation_count()).to_be(2)
+
+    expect(score(default_library, string.rep('x', 200), query_129)).to_be(0)
+    expect(default_library.commandt_test_allocation_count()).to_be(1)
+  end)
+
+  it('uses a single heap allocation for long hidden-dot candidates and zero when excluded', function()
+    local candidate = string.rep('/.a', 800)
+    expect(score(default_library, candidate, '.a') > 0).to_be(true)
+    expect(default_library.commandt_test_allocation_count()).to_be(1)
+
+    expect(score(default_library, candidate, '.a', { never_show_dot_files = true })).to_be(0)
+    expect(default_library.commandt_test_allocation_count()).to_be(0)
+  end)
+
   it('scores a slash boundary', function()
     local expected = reference_score('x/a', 'a')
     expect(expected).to_be_close_to(0.6)

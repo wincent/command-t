@@ -25,7 +25,7 @@
 #include "die.h" /* for die() */
 #include "heap.h" /* for HEAP_PEEK(), heap_free(), heap_insert(), heap_new(), heap_replace_top() */
 #include "scanner.h" /* for scanner_count_snapshot() */
-#include "score.h" /* for commandt_score() */
+#include "score.h" /* for commandt_score_scratch_destroy(), commandt_score_scratch_init(), commandt_score_with_scratch(), score_scratch_t */
 #include "str.h" /* for str_t */
 #include "xmalloc.h" /* for xmalloc() */
 #include "xmap.h" /* for xmap(), xmunmap() */
@@ -47,6 +47,7 @@ typedef struct {
     unsigned worker_count;
     unsigned worker_index;
     matcher_t *matcher;
+    score_scratch_t *scratch;
 
     // May need to temporarily override matcher as a result of smart_case.
     bool ignore_case;
@@ -123,6 +124,7 @@ typedef struct {
     signal_t done;
     pthread_t thread;
     matcher_pool_t *pool;
+    score_scratch_t scratch;
 } pool_worker_t;
 
 // A persistent pool of background workers, created once per matcher and reused
@@ -175,6 +177,7 @@ static matcher_pool_t *pool_create(unsigned worker_count) {
         pool_worker_t *worker = &pool->workers[i];
         worker->pool = pool;
         worker->result = NULL;
+        commandt_score_scratch_init(&worker->scratch);
         signal_init(&worker->go);
         signal_init(&worker->done);
         err = pthread_create(&worker->thread, NULL, pool_worker_run, worker);
@@ -200,6 +203,7 @@ static void pool_destroy(matcher_pool_t *pool) {
     }
     for (unsigned i = 0; i < pool->worker_count; i++) {
         pthread_join(pool->workers[i].thread, NULL);
+        commandt_score_scratch_destroy(&pool->workers[i].scratch);
         signal_destroy(&pool->workers[i].go);
         signal_destroy(&pool->workers[i].done);
     }
@@ -265,6 +269,8 @@ matcher_t *commandt_matcher_new(
     // background workers; a single-threaded matcher needs none.
     matcher->pool =
         matcher->threads > 1 ? pool_create(matcher->threads - 1) : NULL;
+    matcher->scratch = xmalloc(sizeof(score_scratch_t));
+    commandt_score_scratch_init(matcher->scratch);
 
     return matcher;
 }
@@ -273,6 +279,8 @@ void commandt_matcher_free(matcher_t *matcher) {
     // Note that we don't free the scanner here (the scanner's owner is
     // responsible for freeing it).
     pool_destroy(matcher->pool);
+    commandt_score_scratch_destroy(matcher->scratch);
+    free(matcher->scratch);
     if (matcher->haystacks && matcher->haystacks_size) {
         xmunmap(matcher->haystacks, matcher->haystacks_size);
     }
@@ -385,6 +393,7 @@ result_t *commandt_matcher_run(matcher_t *matcher, const char *needle) {
         worker->args.worker_count = worker_count;
         worker->args.worker_index = i;
         worker->args.matcher = matcher;
+        worker->args.scratch = &worker->scratch;
         worker->args.ignore_case = ignore_case;
         worker->args.candidate_count = candidate_count;
         signal_post(&worker->go);
@@ -396,6 +405,7 @@ result_t *commandt_matcher_run(matcher_t *matcher, const char *needle) {
             .worker_count = worker_count,
             .worker_index = worker_count - 1,
             .matcher = matcher,
+            .scratch = matcher->scratch,
             .ignore_case = ignore_case,
             .candidate_count = candidate_count,
         };
@@ -490,6 +500,7 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
     unsigned worker_count = worker_args->worker_count;
     unsigned worker_index = worker_args->worker_index;
     matcher_t *matcher = worker_args->matcher;
+    score_scratch_t *scratch = worker_args->scratch;
     bool ignore_case = worker_args->ignore_case;
     unsigned candidate_count = worker_args->candidate_count;
     size_t needle_length = matcher->needle_length;
@@ -571,8 +582,9 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
                     memchr(candidate->contents, '.', candidate->length) ? 1.0f
                                                                         : 0.0f;
             } else {
-                haystack->score =
-                    commandt_score(haystack, matcher, ignore_case, threshold);
+                haystack->score = commandt_score_with_scratch(
+                    haystack, matcher, ignore_case, threshold, scratch
+                );
             }
 
             if (haystack->score == 0.0f) {

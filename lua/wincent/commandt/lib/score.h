@@ -8,9 +8,10 @@
 
 #include <float.h> /* for FLT_MAX */
 #include <stdbool.h> /* for bool */
+#include <stddef.h> /* for size_t */
 #include <stdint.h> /* for uint32_t */
 
-#include "commandt.h" /* for haystack_t, matcher_t */
+#include "commandt.h" /* for haystack_t, matcher_t, score_scratch_t */
 
 // Needle masks use only bits 0..25, so bit 31 can track whether a candidate
 // mask has been computed without affecting the subset test.
@@ -38,6 +39,35 @@ static inline uint32_t commandt_haystack_char_bit(unsigned char c) {
 // FLT_MAX is outside the scoring range and finite, as required by -ffast-math.
 #define UNSET_SCORE FLT_MAX
 
+// Inline rightmost-match buffer size in `score_scratch_t` (and on the stack
+// when `commandt_score()` is called without a scratch buffer). Covers ordinary
+// queries without heap allocation; longer needles fall back to the heap.
+#ifndef SCORE_RIGHTMOST_INLINE
+#define SCORE_RIGHTMOST_INLINE 128
+#endif
+
+/**
+ * Reusable per-worker scratch buffers for `commandt_score_with_scratch()`.
+ * Allocated lazily and grown on demand so workers avoid both large stack frames
+ * and per-candidate heap allocations.
+ */
+struct score_scratch {
+    void *dp_buffer;
+    float *scores;
+    uint32_t *lists;
+    size_t dp_capacity;
+
+    uint32_t *forbidden;
+    size_t forbidden_capacity;
+
+    uint32_t *rightmost;
+    size_t rightmost_capacity;
+    uint32_t rightmost_inline[SCORE_RIGHTMOST_INLINE];
+};
+
+void commandt_score_scratch_init(score_scratch_t *scratch);
+void commandt_score_scratch_destroy(score_scratch_t *scratch);
+
 /**
  * Scores `haystack` against `matcher`'s normalized needle.
  *
@@ -59,6 +89,18 @@ static inline uint32_t commandt_haystack_char_bit(unsigned char c) {
  */
 float commandt_score(
     haystack_t *haystack, matcher_t *matcher, bool ignore_case, float threshold
+);
+
+/**
+ * Like `commandt_score()`, but reuses `scratch` (when non-NULL) for DP and
+ * pre-scan buffers instead of stack or per-call heap allocations.
+ */
+float commandt_score_with_scratch(
+    haystack_t *haystack,
+    matcher_t *matcher,
+    bool ignore_case,
+    float threshold,
+    score_scratch_t *scratch
 );
 
 /**

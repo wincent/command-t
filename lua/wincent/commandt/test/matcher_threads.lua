@@ -155,4 +155,26 @@ describe('single-threaded versus pooled matchers', function()
     expect(single.match('ab')).to_equal({ long_candidate })
     expect(pooled.match('ab')).to_equal({ long_candidate })
   end)
+
+  it('grows and reuses worker scratch for long hidden-dot candidates and long needles', function()
+    local paths = {}
+    for i = 1, 1025 do
+      paths[i] = string.format('filler-%04d', i)
+    end
+    local long_hidden = string.rep('/.x', 1000) .. '/.yz'
+    local long_needle = string.rep('q', 160)
+    local long_needle_match = 'dir/' .. long_needle .. '/tail'
+    paths[65] = long_hidden -- Worker 1.
+    paths[129] = long_needle_match -- Worker 2.
+
+    local single = get_matcher(paths, { height = 3, threads = 1 })
+    local pooled = get_matcher(paths, { height = 3, threads = 4 })
+
+    expect(single.match('.yz')).to_equal({ long_hidden })
+    expect(pooled.match('.yz')).to_equal({ long_hidden })
+    expect(single.match(long_needle)).to_equal({ long_needle_match })
+    expect(pooled.match(long_needle)).to_equal({ long_needle_match })
+    -- Reuse the grown scratch buffers on a subsequent ordinary query.
+    expect(pooled.match('filler-0001')).to_equal(single.match('filler-0001'))
+  end)
 end)

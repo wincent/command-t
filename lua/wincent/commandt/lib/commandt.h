@@ -177,6 +177,13 @@ typedef struct matcher_pool matcher_pool_t;
 /**
  * @internal
  *
+ * Reusable per-worker scoring scratch (defined in `score.h`).
+ */
+typedef struct score_scratch score_scratch_t;
+
+/**
+ * @internal
+ *
  * The matcher's instance state.
  */
 typedef struct {
@@ -229,6 +236,12 @@ typedef struct {
      * background workers to pool).
      */
     matcher_pool_t *pool;
+
+    /**
+     * Reusable scoring scratch for the calling thread's stripe (background
+     * workers each own their own scratch inside `pool_worker_t`).
+     */
+    score_scratch_t *scratch;
 } matcher_t;
 
 typedef struct {
