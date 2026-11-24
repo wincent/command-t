@@ -105,9 +105,17 @@ float commandt_score_with_scratch(
 
 /**
  * An admissible upper bound on the score that any candidate of length
- * `candidate_length` could achieve for a needle of length `needle_length`. Used
- * by the matcher to skip candidates that cannot possibly enter the results heap.
+ * `candidate_length` could achieve for a needle of length `needle_length`.
  */
 float commandt_score_upper_bound(size_t needle_length, size_t candidate_length);
+
+/**
+ * Returns the largest candidate length whose `commandt_score_upper_bound()`
+ * (with floating-point slack) can still reach `threshold` for a needle of
+ * length `needle_length`, or `SIZE_MAX` if no candidate length can be pruned.
+ * Any non-empty candidate longer than the returned value cannot displace an
+ * entry at `threshold` and may be skipped without scoring.
+ */
+size_t commandt_score_max_viable_length(size_t needle_length, float threshold);
 
 #endif

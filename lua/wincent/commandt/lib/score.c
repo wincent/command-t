@@ -1082,7 +1082,21 @@ static __attribute__((noinline)) float score_without_scratch(
     return result;
 }
 
-float commandt_score_upper_bound(size_t needle_length, size_t candidate_length) {
+// Slack factor applied to `commandt_score_upper_bound()` to avoid false pruning
+// from floating-point rounding in the scorer (including under `-ffast-math`).
+#define SCORE_UPPER_BOUND_SLACK 1.0e-4f
+
+static inline bool upper_bound_prunable(
+    size_t needle_length, size_t candidate_length, float threshold
+) {
+    return commandt_score_upper_bound(needle_length, candidate_length) *
+        (1.0f + SCORE_UPPER_BOUND_SLACK) <
+        threshold;
+}
+
+__attribute__((noinline)) float commandt_score_upper_bound(
+    size_t needle_length, size_t candidate_length
+) {
     if (needle_length == 0 || candidate_length == 0) {
         return 1.0f;
     }
@@ -1094,6 +1108,94 @@ float commandt_score_upper_bound(size_t needle_length, size_t candidate_length) 
     // admissible upper bound: no alignment can score higher, so it is safe to
     // use for pruning.
     return base * (1.0f + BONUS_CONSECUTIVE * (float)(needle_length - 1));
+}
+
+size_t commandt_score_max_viable_length(size_t needle_length, float threshold) {
+    if (needle_length == 0 || threshold <= 0.0f) {
+        return SIZE_MAX;
+    }
+
+    // `commandt_score_upper_bound(n, L)` is monotonically non-increasing in L.
+    // If even `SIZE_MAX` cannot be pruned, no length can be pruned.
+    if (!upper_bound_prunable(needle_length, SIZE_MAX, threshold)) {
+        return SIZE_MAX;
+    }
+    if (upper_bound_prunable(needle_length, 1, threshold)) {
+        return 0;
+    }
+
+    // Solve `M * (1/L + 1/n) * (1 + slack) = threshold` for `L` in double
+    // precision, where `M = (1 + BONUS_CONSECUTIVE * (n - 1)) / 2`.
+    double multiplier =
+        (1.0 + (double)BONUS_CONSECUTIVE * (double)(needle_length - 1)) * 0.5;
+    double rhs = (double)threshold /
+        (multiplier * (1.0 + (double)SCORE_UPPER_BOUND_SLACK));
+    double inv_length = rhs - 1.0 / (double)needle_length;
+
+    // Clamp the initial estimate to a range safely representable in `size_t`.
+    // 2^53 is exact in IEEE-754 double and safely below `SIZE_MAX`.
+    const double max_exact_double = 9007199254740992.0; // 2^53
+    size_t length;
+    if (inv_length <= 0.0 || 1.0 / inv_length >= max_exact_double) {
+        length = (size_t)max_exact_double;
+    } else {
+        double estimate = 1.0 / inv_length;
+        length = estimate < 1.0 ? 1 : (size_t)estimate;
+    }
+
+    // Validate the boundary against `commandt_score_upper_bound()` so rounding
+    // under `-ffast-math` cannot cause false pruning or under-pruning. On
+    // return, `length` is viable and `length + 1` is prunable.
+    if (upper_bound_prunable(needle_length, length, threshold)) {
+        size_t hi = length;
+        size_t step = 1;
+        size_t lo = hi - 1;
+        while (lo > 1 && upper_bound_prunable(needle_length, lo, threshold)) {
+            hi = lo;
+            if (step >= (hi - 1) / 2) {
+                lo = 1;
+                break;
+            }
+            step *= 2;
+            lo = hi - step;
+        }
+        while (lo + 1 < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (upper_bound_prunable(needle_length, mid, threshold)) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        return lo;
+    }
+
+    if (!upper_bound_prunable(needle_length, length + 1, threshold)) {
+        size_t lo = length + 1;
+        size_t step = 1;
+        size_t hi = lo + 1;
+        while (hi < SIZE_MAX &&
+               !upper_bound_prunable(needle_length, hi, threshold)) {
+            lo = hi;
+            if (step > (SIZE_MAX - lo) / 2) {
+                hi = SIZE_MAX;
+                break;
+            }
+            step *= 2;
+            hi = lo + step;
+        }
+        while (lo + 1 < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (upper_bound_prunable(needle_length, mid, threshold)) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        return lo;
+    }
+
+    return length;
 }
 
 static __attribute__((noinline)) float score_empty_cold(

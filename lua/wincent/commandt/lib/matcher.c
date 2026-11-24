@@ -10,6 +10,7 @@
 #include <stdatomic.h> /* for atomic_bool, atomic_load_explicit(), atomic_store_explicit() */
 #include <stdbool.h> /* for bool */
 #include <stddef.h> /* for size_t */
+#include <stdint.h> /* for SIZE_MAX, UINT32_C, uint32_t, uint64_t */
 #include <stdlib.h> /* for posix_memalign(), qsort(), NULL */
 #include <string.h> /* for memchr(), memcpy(), strcpy(), strlen() */
 
@@ -25,7 +26,7 @@
 #include "die.h" /* for die() */
 #include "heap.h" /* for HEAP_PEEK(), heap_free(), heap_insert(), heap_new(), heap_replace_top() */
 #include "scanner.h" /* for scanner_count_snapshot() */
-#include "score.h" /* for commandt_score_scratch_destroy(), commandt_score_scratch_init(), commandt_score_with_scratch(), score_scratch_t */
+#include "score.h" /* for commandt_haystack_bitmask_computed(), commandt_score_max_viable_length(), commandt_score_scratch_destroy(), commandt_score_scratch_init(), commandt_score_with_scratch(), score_scratch_t */
 #include "str.h" /* for str_t */
 #include "xmalloc.h" /* for xmalloc() */
 #include "xmap.h" /* for xmap(), xmunmap() */
@@ -345,12 +346,9 @@ result_t *commandt_matcher_run(matcher_t *matcher, const char *needle) {
 
     matcher->needle = needle_copy;
     matcher->needle_length = needle_length;
+    matcher->needle_bitmask = calculate_bitmask(matcher->needle, needle_length);
 
     if (matcher->last_needle) {
-        // Will compare against previously computed haystack bitmasks.
-        matcher->needle_bitmask =
-            calculate_bitmask(matcher->needle, needle_length);
-
         // Check whether current search extends previous search; if so, we can
         // skip all the non-matches from last time without looking at them.
         bool is_extension = false;
@@ -505,6 +503,9 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
     unsigned candidate_count = worker_args->candidate_count;
     size_t needle_length = matcher->needle_length;
     bool narrowing = matcher->last_needle != NULL;
+    haystack_t *haystacks = matcher->haystacks;
+    uint32_t needle_bitmask = matcher->needle_bitmask;
+    unsigned limit = matcher->limit;
 
     // The empty query and the lone "." query are ordered alphabetically;
     // otherwise we sort by score.
@@ -512,7 +513,14 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
         !(needle_length == 0 ||
           (needle_length == 1 && matcher->needle[0] == '.'));
 
-    heap_t *heap = heap_new(matcher->limit);
+    heap_t *heap = heap_new(limit);
+
+    // Once the heap is full on a score-sorted query, `threshold` tracks the
+    // smallest score it holds and `max_viable_length` tracks the longest
+    // candidate that can still reach `threshold`. Both are updated only when
+    // the heap fills or `heap_replace_top()` raises the root's score.
+    float threshold = 0.0f;
+    size_t max_viable_length = SIZE_MAX;
 
     // Each worker will process a chunk of 64 consecutive needles at a time in
     // order maximize benefit of the CPU cache.
@@ -525,46 +533,35 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
             chunk_end = candidate_count;
         }
         for (unsigned i = chunk_start; i < chunk_end; i++) {
-            haystack_t *haystack = matcher->haystacks + i;
-            if (matcher->needle_bitmask == UNSET_NEEDLE_BITMASK) {
-                haystack->bitmask = UNSET_HAYSTACK_BITMASK;
-            }
+            haystack_t *haystack = haystacks + i;
             if (narrowing && haystack->score == 0.0f) {
                 // Skip over this candidate because it didn't match last
                 // time and it can't match this time either.
                 continue;
             }
 
-            // Once the heap is full (ie. `heap->count == matcher->limit`), the
-            // smallest score it holds is the threshold a candidate must reach to
-            // displace anything. Passing it to `commandt_score()` lets the
-            // scorer abandon a candidate as soon as its best achievable score
-            // provably falls short. A threshold of 0 disables this pruning,
-            // but not the work-cap fallback.
-            float threshold = 0.0f;
-            if (sort_by_score && heap->count == matcher->limit) {
-                threshold = HEAP_PEEK(heap)->score;
-                size_t candidate_length = haystack->candidate->length;
-                if (candidate_length > 0) {
-                    // `commandt_score_upper_bound()` gives the highest score any
-                    // candidate of this length could achieve for this needle, so
-                    // anything below the threshold can be skipped without
-                    // scoring at all. Slack avoids false positives from
-                    // floating-point rounding in the scorer.
-                    float upper_bound = commandt_score_upper_bound(
-                        needle_length, candidate_length
-                    );
-                    float slack = 1.0e-4f;
-                    if (upper_bound * (1.0f + slack) < threshold) {
-                        // We did not establish whether this candidate matches the
-                        // current query. A stale zero would incorrectly mark it
-                        // as a known non-match if the query is then extended.
-                        if (!narrowing && haystack->score == 0.0f) {
-                            haystack->score = UNSET_SCORE;
-                        }
-                        continue;
-                    }
+            // Run the bitmask prefilter before length pruning: `bitmask` sits
+            // in L1 alongside `score`, so candidates missing a required letter
+            // avoid touching `scanner->candidates` and are permanently marked
+            // `0.0f` for subsequent query extensions.
+            if (needle_bitmask != 0) {
+                uint32_t bitmask = haystack->bitmask;
+                if (commandt_haystack_bitmask_computed(bitmask) &&
+                    (needle_bitmask & bitmask) != needle_bitmask) {
+                    haystack->score = 0.0f;
+                    continue;
                 }
+            }
+
+            if (max_viable_length != SIZE_MAX &&
+                haystack->candidate->length > max_viable_length) {
+                // We did not establish whether this candidate matches the
+                // current query. A stale zero would incorrectly mark it
+                // as a known non-match if the query is then extended.
+                if (!narrowing && haystack->score == 0.0f) {
+                    haystack->score = UNSET_SCORE;
+                }
+                continue;
             }
 
             // A lone query dot can match any literal dot under the default or
@@ -598,14 +595,28 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
                 haystack->score = 1.0f;
             }
 
-            if (heap->count == matcher->limit) {
+            if (heap->count == limit) {
                 // Full heap: replace the worst entry (root) in place if this
                 // candidate beats it, avoiding an insert-then-extract.
                 if (commandt_cmp_score(haystack, HEAP_PEEK(heap)) < 0) {
                     heap_replace_top(heap, haystack);
+                    if (sort_by_score) {
+                        float new_threshold = HEAP_PEEK(heap)->score;
+                        if (new_threshold > threshold) {
+                            threshold = new_threshold;
+                            max_viable_length = commandt_score_max_viable_length(
+                                needle_length, threshold
+                            );
+                        }
+                    }
                 }
             } else {
                 heap_insert(heap, haystack);
+                if (sort_by_score && heap->count == limit) {
+                    threshold = HEAP_PEEK(heap)->score;
+                    max_viable_length =
+                        commandt_score_max_viable_length(needle_length, threshold);
+                }
             }
         }
     }

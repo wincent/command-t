@@ -489,4 +489,64 @@ describe('matcher differential tests', function()
     expect(fresh.match('.b')).to_equal({ 'a.b', 'x.b' })
     expect(reused.match('.b')).to_equal({ 'a.b', 'x.b' })
   end)
+
+  it(
+    'agrees on cold and warmed matchers when bitmask prefiltering and length pruning interact across extensions',
+    function()
+      local paths = {
+        'a',
+        'cd',
+        'cdefghijklmnop',
+        'ab',
+        'abcdefghij/klmnop',
+        'a/b/c/d/e/f/g/h/i/j/k/z',
+        'z',
+        '12345',
+        '12/34/56/78/90/a',
+      }
+      local warmed = get_matcher(paths, { height = 1 })
+      local cold = get_matcher(paths, { height = 1 })
+      local unpruned = get_matcher(paths, { height = #paths })
+
+      -- Warm bitmasks on one matcher while leaving the other cold for its first
+      -- non-empty query, then exercise replacement, pruning, and extensions.
+      warmed.match('')
+      for _, query in ipairs({ 'z', 'a', 'ab', 'abz', '12', '12a', 'c', 'cp', 'a', 'az' }) do
+        local fresh = get_matcher(paths, { height = 1 })
+        local expected = fresh.match(query)
+        local all = unpruned.match(query)
+        expect(expected).to_equal(#all > 0 and { all[1] } or {})
+        expect(warmed.match(query)).to_equal(expected)
+        expect(cold.match(query)).to_equal(expected)
+      end
+    end
+  )
+
+  it('preserves alphabetical ties at the exact max_viable_length boundary as threshold rises', function()
+    local paths = {
+      'zzzzzz/ab',
+      'zzzz/ab',
+      'zz/ab',
+      'z/ab',
+      'b/ab',
+      'a/ab',
+      'ab/zzzzzzzzzzzz',
+      'AB',
+      'aB',
+      'Ab',
+      'ab',
+    }
+    local unpruned = get_matcher(paths, { height = #paths })
+    local limited_two = get_matcher(paths, { height = 2 })
+    local limited_three = get_matcher(paths, { height = 3 })
+
+    -- Warm bitmasks first, then run a query whose heap threshold rises several
+    -- times during the scan and ends on four equal-scoring 2-byte ties.
+    limited_two.match('')
+    limited_three.match('')
+
+    local all = unpruned.match('ab')
+    expect(limited_two.match('ab')).to_equal({ all[1], all[2] })
+    expect(limited_three.match('ab')).to_equal({ all[1], all[2], all[3] })
+  end)
 end)

@@ -13,6 +13,8 @@ ffi.cdef([[
     bool never_show_dot_files
   );
   unsigned commandt_test_allocation_count(void);
+  float commandt_score_upper_bound(size_t needle_length, size_t candidate_length);
+  size_t commandt_score_max_viable_length(size_t needle_length, float threshold);
 ]])
 
 local directory = debug.getinfo(1).source:match('@?(.*/)') .. '../lib/.make/'
@@ -537,6 +539,92 @@ describe('exhaustive short-input score comparisons', function()
               late_cap_heap
             )
           )
+        end
+      end
+    end
+  end)
+end)
+
+describe('commandt_score_max_viable_length', function()
+  local size_max = ffi.cast('size_t', -1)
+  local one_plus_slack = tonumber(ffi.cast('float', 1.0 + 1.0e-4))
+
+  local function is_prunable(needle_length, candidate_length, threshold)
+    local bound = default_library.commandt_score_upper_bound(needle_length, candidate_length)
+    return tonumber(ffi.cast('float', bound * one_plus_slack)) < tonumber(threshold)
+  end
+
+  it('returns SIZE_MAX when needle_length is zero or threshold is non-positive', function()
+    expect(default_library.commandt_score_max_viable_length(0, 0.9) == size_max).to_be(true)
+    expect(default_library.commandt_score_max_viable_length(3, 0.0) == size_max).to_be(true)
+    expect(default_library.commandt_score_max_viable_length(3, -1.0) == size_max).to_be(true)
+  end)
+
+  it('returns SIZE_MAX when threshold is at or below the large-length asymptote', function()
+    -- For n = 1, upper_bound(1, L) -> 0.5 as L -> infinity.
+    expect(default_library.commandt_score_max_viable_length(1, 0.5) == size_max).to_be(true)
+    expect(default_library.commandt_score_max_viable_length(1, 0.50004) == size_max).to_be(true)
+    -- For n = 2, upper_bound(2, L) -> (1 + 1.3) / 4 = 0.575.
+    expect(default_library.commandt_score_max_viable_length(2, 0.575) == size_max).to_be(true)
+  end)
+
+  it('returns 0 when even a 1-byte candidate cannot reach threshold', function()
+    expect(default_library.commandt_score_max_viable_length(1, 1.01) == 0).to_be(true)
+    expect(default_library.commandt_score_max_viable_length(2, 2.0) == 0).to_be(true)
+    expect(default_library.commandt_score_max_viable_length(5, 1e30) == 0).to_be(true)
+  end)
+
+  it('matches commandt_score_upper_bound() at every boundary across needle lengths and thresholds', function()
+    local needle_lengths = { 1, 2, 3, 5, 10, 50, 128, 1000 }
+    local sample_lengths = { 1, 2, 3, 5, 10, 25, 100, 1000, 10000, 100000 }
+
+    for _, n in ipairs(needle_lengths) do
+      local asymptote = default_library.commandt_score_upper_bound(n, size_max)
+      local thresholds = {
+        asymptote * 0.99,
+        asymptote,
+        asymptote * (1 + 1e-4) + 1e-6,
+        asymptote * (1 + 1e-4) + 1e-4,
+        asymptote * (1 + 1e-4) + 1e-2,
+        asymptote * 1.1,
+        asymptote * 1.5,
+      }
+      for _, len in ipairs(sample_lengths) do
+        local bound = default_library.commandt_score_upper_bound(n, len)
+        thresholds[#thresholds + 1] = bound
+        thresholds[#thresholds + 1] = bound * (1 + 1e-4)
+        thresholds[#thresholds + 1] = bound * (1 + 1e-4) * (1 + 1e-6)
+        thresholds[#thresholds + 1] = bound * (1 + 1e-4) * (1 - 1e-6)
+      end
+
+      for _, raw_threshold in ipairs(thresholds) do
+        local threshold = ffi.cast('float', raw_threshold)
+        local max_len = default_library.commandt_score_max_viable_length(n, threshold)
+        if max_len == size_max then
+          if is_prunable(n, size_max, threshold) then
+            error(string.format('n=%d threshold=%g returned SIZE_MAX but SIZE_MAX is prunable', n, tonumber(threshold)))
+          end
+        else
+          if max_len > 0 and is_prunable(n, max_len, threshold) then
+            error(
+              string.format(
+                'n=%d threshold=%g returned max_len=%s which is itself prunable',
+                n,
+                tonumber(threshold),
+                tostring(max_len)
+              )
+            )
+          end
+          if not is_prunable(n, max_len + 1, threshold) then
+            error(
+              string.format(
+                'n=%d threshold=%g returned max_len=%s but max_len+1 is still viable',
+                n,
+                tonumber(threshold),
+                tostring(max_len)
+              )
+            )
+          end
         end
       end
     end
