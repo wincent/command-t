@@ -261,6 +261,37 @@ describe('score.c against an exhaustive alignment oracle', function()
     expect(score(default_library, 'a/.b', '')).to_be(-1)
     expect(score(heap_library, 'a/.b', '')).to_be(-1)
   end)
+
+  it('scores interior gaps across the 256-entry reciprocal table boundary', function()
+    for _, gap in ipairs({ 254, 255, 256, 257 }) do
+      local candidate = 'a' .. string.rep('x', gap - 1) .. 'b'
+      local expected = reference_score(candidate, 'ab')
+      expect(score(default_library, candidate, 'ab')).to_be_close_to(expected)
+      expect(score(heap_library, candidate, 'ab')).to_be_close_to(expected)
+
+      local hidden = '.a' .. string.rep('x', gap - 1) .. 'b'
+      local expected_hidden = reference_score(hidden, '.ab')
+      expect(score(default_library, hidden, '.ab')).to_be_close_to(expected_hidden)
+      expect(score(heap_library, hidden, '.ab')).to_be_close_to(expected_hidden)
+    end
+  end)
+
+  it('keeps running prefix maxima exact across high late predecessors and hidden-dot segments', function()
+    local cases = {
+      { 'xxaxax/axxxb', 'ab' },
+      { 'axaxax/axxb', 'ab' },
+      { 'a' .. string.rep('x', 20) .. '/abbc', 'abc' },
+      { 'a/a/.xxax/axxxb', '.ab' },
+      { 'a/.ax/ax/.xxax/axxb', '..ab' },
+    }
+    for _, case in ipairs(cases) do
+      local candidate, query = case[1], case[2]
+      local expected = reference_score(candidate, query)
+      expect(expected > 0).to_be(true)
+      expect(score(default_library, candidate, query)).to_be_close_to(expected)
+      expect(score(heap_library, candidate, query)).to_be_close_to(expected)
+    end
+  end)
 end)
 
 describe('forced work-cap fallback', function()

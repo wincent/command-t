@@ -5,6 +5,7 @@
 
 #include "score.h"
 
+#include <assert.h> /* for assert() */
 #include <stddef.h> /* for size_t */
 #include <stdint.h> /* for SIZE_MAX, UINT32_MAX, uint32_t, uint64_t */
 #ifdef DEBUG_SCORING
@@ -86,7 +87,8 @@ static __attribute__((noinline)) void score_scratch_grow_dp(
 ) {
     size_t capacity = grow_capacity(scratch->dp_capacity, 256, needed);
     free(scratch->dp_buffer);
-    size_t score_bytes = 2 * capacity * sizeof(float);
+    // Reserve space for two DP score rows plus the running prefix-maximum row.
+    size_t score_bytes = 3 * capacity * sizeof(float);
     size_t list_bytes = 2 * capacity * sizeof(uint32_t);
     char *buffer = xmalloc(score_bytes + list_bytes);
     scratch->dp_buffer = buffer;
@@ -157,6 +159,54 @@ static inline ssize_t forbidden_dot_index(haystack_t *haystack) {
     return haystack->first_dot;
 }
 
+// Precomputed interior-gap decay factors `0.75f / (float)d` for distances
+// `2 <= d < INV_GAP_SIZE`. Indices 0 and 1 hold `1.0f` to match `factor_for()`
+// for distance <= 1 without dividing by zero.
+#define INV_GAP_SIZE 256
+#define INV_GAP_ENTRY(d) (0.75f / (float)(d))
+#define INV_GAP_4(b) \
+    INV_GAP_ENTRY((b) + 0), INV_GAP_ENTRY((b) + 1), INV_GAP_ENTRY((b) + 2), \
+        INV_GAP_ENTRY((b) + 3)
+#define INV_GAP_16(b) \
+    INV_GAP_4((b) + 0), INV_GAP_4((b) + 4), INV_GAP_4((b) + 8), \
+        INV_GAP_4((b) + 12)
+#define INV_GAP_64(b) \
+    INV_GAP_16((b) + 0), INV_GAP_16((b) + 16), INV_GAP_16((b) + 32), \
+        INV_GAP_16((b) + 48)
+
+static const float INV_GAP[] = {
+    1.0f,
+    1.0f,
+    INV_GAP_ENTRY(2),
+    INV_GAP_ENTRY(3),
+    INV_GAP_4(4),
+    INV_GAP_4(8),
+    INV_GAP_4(12),
+    INV_GAP_16(16),
+    INV_GAP_16(32),
+    INV_GAP_16(48),
+    INV_GAP_64(64),
+    INV_GAP_64(128),
+    INV_GAP_64(192),
+};
+
+_Static_assert(
+    sizeof(INV_GAP) / sizeof(INV_GAP[0]) == INV_GAP_SIZE,
+    "INV_GAP table size must match INV_GAP_SIZE"
+);
+
+#undef INV_GAP_64
+#undef INV_GAP_16
+#undef INV_GAP_4
+#undef INV_GAP_ENTRY
+
+static inline float inv_gap_factor(size_t distance) {
+    if (__builtin_expect(distance < INV_GAP_SIZE, 1)) {
+        return INV_GAP[distance];
+    }
+    return 0.75f / (float)distance;
+}
+
 // The historical per-character factor: how much a match at `haystack_idx` is
 // worth relative to `max_score_per_char`, given that the previous matched
 // character was at `last_idx`. A distance of 0 or 1 (ie. the very first
@@ -176,7 +226,7 @@ static inline float factor_for(const char *haystack, size_t j, size_t last_idx) 
         if (d >= 'A' && d <= 'Z') {
             return BONUS_CAMEL;
         }
-        return (1.0f / distance) * 0.75f;
+        return inv_gap_factor(distance);
     } else if (last == '/') {
         return BONUS_SLASH;
     } else if (last == '-' || last == '_' || last == ' ' || (last >= '0' && last <= '9')) {
@@ -186,7 +236,7 @@ static inline float factor_for(const char *haystack, size_t j, size_t last_idx) 
     }
     // No "special" char behind this one, so the factor diminishes as the gap
     // grows.
-    return (1.0f / distance) * 0.75f;
+    return inv_gap_factor(distance);
 }
 
 // The part of `factor_for()` that does *not* depend on the previous match's
@@ -408,9 +458,15 @@ static __attribute__((noinline)) float score_with_dots(
         }
     }
 
+    // `scores` holds three `limit`-sized float rows: `cur_score`, `prev_score`,
+    // and `prev_prefix_max`.
     float *prev_score = scores + limit, *cur_score = scores;
+    float *prev_prefix_max = scores + 2 * limit;
     uint32_t *prev_list = lists + limit, *cur_list = lists;
     size_t prev_count = 0, cur_count = 0;
+    float consecutive_bonus = base * BONUS_CONSECUTIVE;
+    float max_gap_term = base * INV_GAP[2];
+    const bool small_gap = limit <= INV_GAP_SIZE;
     float row_max = 0.0f;
     size_t cells = 0;
 
@@ -466,7 +522,6 @@ static __attribute__((noinline)) float score_with_dots(
         // later dot, so only non-dot rows enforce segment boundaries.
         size_t forbidden_index = needle_i == '.' ? forbidden_count : 0;
         float prefix_max = 0.0f;
-        bool have_prefix = false;
         row_max = 0.0f;
 
         size_t first_j = (size_t)prev_list[0] + 1;
@@ -483,7 +538,6 @@ static __attribute__((noinline)) float score_with_dots(
                 }
                 pk = segment_start;
                 prefix_max = 0.0f;
-                have_prefix = false;
             }
 
             char d = haystack[j];
@@ -497,34 +551,35 @@ static __attribute__((noinline)) float score_with_dots(
 
             while (pk < prev_count && (size_t)prev_list[pk] + 2 <= j) {
                 float score = prev_score[prev_list[pk]];
-                if (!have_prefix || score > prefix_max) {
-                    prefix_max = score;
-                    have_prefix = true;
-                }
+                prefix_max = score > prefix_max ? score : prefix_max;
+                prev_prefix_max[pk] = prefix_max;
                 pk++;
             }
 
             float best = 0.0f;
             if (pk < prev_count && (size_t)prev_list[pk] == j - 1) {
-                best = prev_score[j - 1] + base * BONUS_CONSECUTIVE;
+                best = prev_score[j - 1] + consecutive_bonus;
             }
 
-            if (have_prefix) {
+            if (pk > segment_start) {
                 float factor = boundary_factor(haystack, j);
                 if (factor >= 0.0f) {
                     float candidate = base * factor + prefix_max;
                     if (candidate > best) {
                         best = candidate;
                     }
-                } else {
-                    float k = base * 0.75f;
+                } else if (prefix_max + max_gap_term > best) {
                     for (size_t t = pk; t-- > segment_start;) {
                         if (++cells > SCORE_CELL_CAP) {
                             goto capped;
                         }
                         size_t p = prev_list[t];
-                        float gap_term = k / (float)(j - p);
-                        if (prefix_max + gap_term <= best) {
+                        size_t gap = j - p;
+                        float gap_term = base *
+                            (small_gap || gap < INV_GAP_SIZE
+                                 ? INV_GAP[gap]
+                                 : 0.75f / (float)gap);
+                        if (prev_prefix_max[t] + gap_term <= best) {
                             break;
                         }
                         float candidate = prev_score[p] + gap_term;
@@ -538,9 +593,7 @@ static __attribute__((noinline)) float score_with_dots(
             if (best > 0.0f) {
                 cur_score[j] = best;
                 cur_list[cur_count++] = (uint32_t)j;
-                if (best > row_max) {
-                    row_max = best;
-                }
+                row_max = best > row_max ? best : row_max;
             }
         }
 
@@ -586,9 +639,15 @@ static __attribute__((noinline)) float score_dp(
     float threshold
 ) {
     size_t limit = (size_t)rightmost_match_p[needle_length - 1] + 1;
+    // `scores` holds three `limit`-sized float rows: `cur_score`, `prev_score`,
+    // and `prev_prefix_max`.
     float *prev_score = scores + limit, *cur_score = scores;
+    float *prev_prefix_max = scores + 2 * limit;
     uint32_t *prev_list = lists + limit, *cur_list = lists;
     size_t prev_count = 0, cur_count = 0;
+    float consecutive_bonus = base * BONUS_CONSECUTIVE;
+    float max_gap_term = base * INV_GAP[2];
+    const bool small_gap = limit <= INV_GAP_SIZE;
 
     // `row_max` is the best score in the row just completed. After row `i`, the
     // final score cannot exceed `row_max + BONUS_CONSECUTIVE * base * remaining`
@@ -651,10 +710,11 @@ static __attribute__((noinline)) float score_dp(
         // `prefix_max` tracks the best previous-row score among positions
         // `p <= j - 2` (ie. eligible non-consecutive predecessors), advanced
         // incrementally as `j` increases. `pk` is how far into `prev_list` it
-        // has consumed.
+        // has consumed. Every reachable score is strictly positive, so `0.0f`
+        // acts as the identity and `pk > 0` indicates at least one eligible
+        // predecessor.
         size_t pk = 0;
         float prefix_max = 0.0f;
-        bool have_prefix = false;
         row_max = 0.0f;
 
         // The leftmost position `needle[i]` could occupy is one past the
@@ -674,15 +734,15 @@ static __attribute__((noinline)) float score_dp(
             }
 
             // Fast path. Fold every eligible non-consecutive predecessor
-            // `p <= j - 2` into `prefix_max`. Afterwards `prev_list[pk]` is the
-            // first entry `> j - 2`, so it names the consecutive predecessor
-            // exactly when it equals `j - 1`.
+            // `p <= j - 2` into `prefix_max` and record the running prefix
+            // maximum at each index so the interior-gap scan can terminate as
+            // soon as `prev_prefix_max[t] + gap_term <= best`. Afterwards
+            // `prev_list[pk]` is the first entry `> j - 2`, so it names the
+            // consecutive predecessor exactly when it equals `j - 1`.
             while (pk < prev_count && (size_t)prev_list[pk] + 2 <= j) {
                 float s = prev_score[prev_list[pk]];
-                if (!have_prefix || s > prefix_max) {
-                    prefix_max = s;
-                    have_prefix = true;
-                }
+                prefix_max = s > prefix_max ? s : prefix_max;
+                prev_prefix_max[pk] = prefix_max;
                 pk++;
             }
 
@@ -690,10 +750,10 @@ static __attribute__((noinline)) float score_dp(
 
             // Consecutive predecessor at `j - 1` (worth `BONUS_CONSECUTIVE`).
             if (pk < prev_count && (size_t)prev_list[pk] == j - 1) {
-                best = prev_score[j - 1] + base * BONUS_CONSECUTIVE;
+                best = prev_score[j - 1] + consecutive_bonus;
             }
 
-            if (have_prefix) {
+            if (pk > 0) {
                 float bf = boundary_factor(haystack_p, j);
                 if (bf >= 0.0f) {
                     // Boundary bonus is independent of the predecessor, so the
@@ -702,19 +762,24 @@ static __attribute__((noinline)) float score_dp(
                     if (cand > best) {
                         best = cand;
                     }
-                } else {
+                } else if (prefix_max + max_gap_term > best) {
                     // Interior gap: contribution `base * 0.75 / (j - p)`
-                    // shrinks as the gap grows. Scan predecessors closest-first
-                    // and stop once even `prefix_max` plus the (decreasing) gap
-                    // term can no longer beat the best found so far.
-                    float k = base * 0.75f;
+                    // shrinks as the gap grows. Skip the loop altogether when
+                    // even the minimum gap (`j - p == 2`, worth `max_gap_term`)
+                    // plus `prefix_max` cannot beat `best`. Otherwise scan
+                    // predecessors closest-first and stop once
+                    // `prev_prefix_max[t] + gap_term <= best`.
                     for (size_t t = pk; t-- > 0;) {
                         if (work_remaining-- == 0) {
                             goto capped;
                         }
                         size_t p = prev_list[t];
-                        float gap_term = k / (float)(j - p);
-                        if (prefix_max + gap_term <= best) {
+                        size_t gap = j - p;
+                        float gap_term = base *
+                            (small_gap || gap < INV_GAP_SIZE
+                                 ? INV_GAP[gap]
+                                 : 0.75f / (float)gap);
+                        if (prev_prefix_max[t] + gap_term <= best) {
                             break;
                         }
                         float cand = prev_score[p] + gap_term;
@@ -725,13 +790,10 @@ static __attribute__((noinline)) float score_dp(
                 }
             }
 
-            if (best > 0.0f) {
-                cur_score[j] = best;
-                cur_list[cur_count++] = (uint32_t)j;
-                if (best > row_max) {
-                    row_max = best;
-                }
-            }
+            assert(best > 0.0f);
+            cur_score[j] = best;
+            cur_list[cur_count++] = (uint32_t)j;
+            row_max = best > row_max ? best : row_max;
         }
 
         if (cur_count == 0) {
@@ -916,7 +978,7 @@ static __attribute__((noinline)) float score_dp_stack(
     float base,
     float threshold
 ) {
-    float stack_score[2 * SCORE_SCRATCH_STACK];
+    float stack_score[3 * SCORE_SCRATCH_STACK];
     uint32_t stack_list[2 * SCORE_SCRATCH_STACK];
     return score_dp(
         haystack_p,
@@ -942,7 +1004,7 @@ static __attribute__((noinline)) float score_with_dots_stack(
     float base,
     float threshold
 ) {
-    float stack_score[2 * SCORE_SCRATCH_STACK];
+    float stack_score[3 * SCORE_SCRATCH_STACK];
     uint32_t stack_list[2 * SCORE_SCRATCH_STACK];
     uint32_t stack_forbidden[(SCORE_SCRATCH_STACK + 1) / 2];
     return score_with_dots(
@@ -1036,7 +1098,7 @@ static __attribute__((noinline)) float score_without_scratch(
         }
     } else if (has_dots) {
         size_t max_forbidden = (limit - (size_t)first_dot + 1) / 2;
-        size_t score_bytes = 2 * limit * sizeof(float);
+        size_t score_bytes = 3 * limit * sizeof(float);
         size_t list_bytes = 2 * limit * sizeof(uint32_t);
         size_t forbidden_bytes = max_forbidden * sizeof(uint32_t);
         char *heap = xmalloc(score_bytes + list_bytes + forbidden_bytes);
@@ -1058,7 +1120,7 @@ static __attribute__((noinline)) float score_without_scratch(
         );
         free(heap);
     } else {
-        size_t score_bytes = 2 * limit * sizeof(float);
+        size_t score_bytes = 3 * limit * sizeof(float);
         size_t list_bytes = 2 * limit * sizeof(uint32_t);
         char *heap = xmalloc(score_bytes + list_bytes);
         float *scores = (float *)heap;
