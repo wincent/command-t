@@ -549,4 +549,54 @@ describe('matcher differential tests', function()
     expect(limited_two.match('ab')).to_equal({ all[1], all[2] })
     expect(limited_three.match('ab')).to_equal({ all[1], all[2], all[3] })
   end)
+
+  it('retains length-pruned and threshold-pruned candidates in the active list across extensions', function()
+    local paths = {
+      'a',
+      'a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/abz',
+      'a' .. string.rep('x', 80) .. 'aby',
+      'ab',
+    }
+    -- Pad with non-matching filler so active count drops well below the
+    -- active-list threshold after "a" and exercises active-list compaction.
+    for i = 1, 200 do
+      paths[#paths + 1] = string.format('0000-%04d', i)
+    end
+
+    local reused = get_matcher(paths, { height = 1 })
+    local unpruned = get_matcher(paths, { height = #paths })
+
+    for _, query in ipairs({ '', 'a', 'ab', 'abz', 'ab', 'aby', 'zzz', 'zzzq', 'a' }) do
+      local fresh = get_matcher(paths, { height = 1 })
+      local expected = fresh.match(query)
+      local all = unpruned.match(query)
+      expect(expected).to_equal(#all > 0 and { all[1] } or {})
+      expect(reused.match(query)).to_equal(expected)
+    end
+  end)
+
+  it('handles active-list overflow, narrowing to zero, and recovery on backspace or replacement', function()
+    local paths = {}
+    -- Over half match "a" (overflowing active recording), under half match
+    -- "ab" (populating the active list), and fewer match "abc" / "abcd".
+    for i = 1, 160 do
+      paths[#paths + 1] = string.format('a-%04d', i)
+    end
+    for i = 1, 80 do
+      paths[#paths + 1] = string.format('ab-%04d', i)
+    end
+    for i = 1, 10 do
+      paths[#paths + 1] = string.format('abc-%04d', i)
+    end
+    paths[#paths + 1] = 'abcd-only'
+    for i = 1, 50 do
+      paths[#paths + 1] = string.format('0000-%04d', i)
+    end
+
+    local reused = get_matcher(paths, { height = 5 })
+    for _, query in ipairs({ 'a', 'ab', 'abc', 'abcd', 'abcde', 'abcdef', 'abcd', 'ab', 'a', '', 'abcd' }) do
+      local fresh = get_matcher(paths, { height = 5 })
+      expect(reused.match(query)).to_equal(fresh.match(query))
+    end
+  end)
 end)

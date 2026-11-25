@@ -177,4 +177,77 @@ describe('single-threaded versus pooled matchers', function()
     -- Reuse the grown scratch buffers on a subsequent ordinary query.
     expect(pooled.match('filler-0001')).to_equal(single.match('filler-0001'))
   end)
+
+  it('agrees across pooled-to-single-threaded active-list transitions, overflow, zero active, and backspace', function()
+    local paths = {}
+    -- 2,600 candidates:
+    -- - "a": ~1,600 matches (> 50%, overflows active recording across 4 workers)
+    -- - "ab": ~1,100 matches (<= 50% and >= THREAD_THRESHOLD, pooled active list)
+    -- - "abc": 80 matches (< THREAD_THRESHOLD, single-threaded active compaction)
+    -- - "abcd": 5 matches (single-threaded active compaction)
+    -- - "abcde": 0 matches (zero-active list)
+    for i = 1, 1000 do
+      paths[#paths + 1] = string.format('0000-%04d', i)
+    end
+    for i = 1, 500 do
+      paths[#paths + 1] = string.format('a-%04d', i)
+    end
+    for i = 1, 1020 do
+      paths[#paths + 1] = string.format('ab-%04d', i)
+    end
+    for i = 1, 75 do
+      paths[#paths + 1] = string.format('abc-%04d', i)
+    end
+    for i = 1, 5 do
+      paths[#paths + 1] = string.format('abcd-%04d', i)
+    end
+
+    local single = get_matcher(paths, { height = 5, threads = 1 })
+    local pooled = get_matcher(paths, { height = 5, threads = 4 })
+
+    local queries = {
+      '',
+      'a',
+      'ab',
+      'abc',
+      'abcd',
+      'abcde',
+      'abcdef',
+      'abcd',
+      'abc',
+      'ab',
+      'a',
+      '0000',
+      '0000-0001',
+      '',
+    }
+    for _, query in ipairs(queries) do
+      local fresh = get_matcher(paths, { height = 5, threads = 1 })
+      local expected = fresh.match(query)
+      expect(single.match(query)).to_equal(expected)
+      expect(pooled.match(query)).to_equal(expected)
+    end
+  end)
+
+  it('retains length-pruned candidates in worker stripes when narrowing drops below the thread threshold', function()
+    local paths = {}
+    for i = 1, 1500 do
+      paths[i] = string.format('0000-%04d', i)
+    end
+    -- Place short matches and long matches across distinct 64-entry stripes.
+    paths[1] = 'ab'
+    paths[65] = 'ab/' .. string.rep('x', 120) .. '/target1'
+    paths[129] = 'ab/' .. string.rep('y', 120) .. '/target2'
+    paths[193] = 'ab/mid'
+
+    local single = get_matcher(paths, { height = 1, threads = 1 })
+    local pooled = get_matcher(paths, { height = 1, threads = 4 })
+
+    for _, query in ipairs({ '', 'a', 'ab', 'abtarget2', 'ab', 'abtarget1' }) do
+      local fresh = get_matcher(paths, { height = 1, threads = 1 })
+      local expected = fresh.match(query)
+      expect(single.match(query)).to_equal(expected)
+      expect(pooled.match(query)).to_equal(expected)
+    end
+  end)
 end)

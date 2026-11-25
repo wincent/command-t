@@ -10,7 +10,7 @@
 #include <stdatomic.h> /* for atomic_bool, atomic_load_explicit(), atomic_store_explicit() */
 #include <stdbool.h> /* for bool */
 #include <stddef.h> /* for size_t */
-#include <stdint.h> /* for SIZE_MAX, UINT32_C, uint32_t, uint64_t */
+#include <stdint.h> /* for SIZE_MAX, UINT32_C, UINT32_MAX, uint32_t, uint64_t */
 #include <stdlib.h> /* for posix_memalign(), qsort(), NULL */
 #include <string.h> /* for memchr(), memcpy(), strcpy(), strlen() */
 
@@ -21,21 +21,30 @@
 #include <semaphore.h> /* for sem_t, sem_init(), sem_post(), sem_wait() */
 #endif
 
-#include "commandt.h" /* for haystack_t, matcher_t, scanner_t */
+#include "commandt.h" /* for active_list_t, haystack_t, matcher_t, scanner_t */
 #include "compare.h" /* for commandt_cmp_alpha(), commandt_cmp_score() */
 #include "die.h" /* for die() */
 #include "heap.h" /* for HEAP_PEEK(), heap_free(), heap_insert(), heap_new(), heap_replace_top() */
 #include "scanner.h" /* for scanner_count_snapshot() */
 #include "score.h" /* for commandt_haystack_bitmask_computed(), commandt_score_max_viable_length(), commandt_score_scratch_destroy(), commandt_score_scratch_init(), commandt_score_with_scratch(), score_scratch_t */
 #include "str.h" /* for str_t */
-#include "xmalloc.h" /* for xmalloc() */
+#include "xmalloc.h" /* for xmalloc(), xrealloc() */
 #include "xmap.h" /* for xmap(), xmunmap() */
 
 // Avoid the overhead of threading when search space is small.
 #define THREAD_THRESHOLD 1000
 
+// Switch a narrowing query from a full linear scan to iterating the compact
+// active-candidate index lists once active candidates drop to at most
+// `1 / ACTIVE_THRESHOLD_DIVISOR` of the previously covered candidates.
+#define ACTIVE_THRESHOLD_DIVISOR 2
+
 // Arbitrary limit to stop people from doing self-harm.
 #define MAX_THREADS 128
+
+_Static_assert(
+    sizeof(unsigned) <= sizeof(uint32_t), "candidate indices must fit in uint32_t"
+);
 
 // Cache line size used to pad the per-worker pool slots so that one worker
 // writing its results never invalidates a neighbouring worker's (or the main
@@ -49,6 +58,7 @@ typedef struct {
     unsigned worker_index;
     matcher_t *matcher;
     score_scratch_t *scratch;
+    active_list_t *active;
 
     // May need to temporarily override matcher as a result of smart_case.
     bool ignore_case;
@@ -56,6 +66,16 @@ typedef struct {
     // Snapshot of the scanner's candidate count for this run (an async scanner's
     // count may keep growing, but a single run works against a fixed snapshot).
     unsigned candidate_count;
+
+    // When `use_active` is true, iterate the active-candidate index list(s)
+    // covering `[0, active_covered)` and scan newly streamed candidates in
+    // `[active_covered, candidate_count)`. Otherwise scan `[0, candidate_count)`
+    // linearly, recording surviving indices into `active` if `record_active`.
+    unsigned active_covered;
+    unsigned record_limit;
+    bool *active_overflow;
+    bool use_active;
+    bool record_active;
 } worker_args_t;
 
 // A one-shot wake primitive (a binary semaphore) used to build the matcher's
@@ -126,6 +146,8 @@ typedef struct {
     pthread_t thread;
     matcher_pool_t *pool;
     score_scratch_t scratch;
+    active_list_t active;
+    bool active_overflow;
 } pool_worker_t;
 
 // A persistent pool of background workers, created once per matcher and reused
@@ -138,6 +160,7 @@ struct matcher_pool {
 };
 
 // Forward declarations.
+static void active_list_grow(active_list_t *list, unsigned needed);
 static uint32_t calculate_bitmask(const char *str, unsigned long length);
 static int cmp_alpha_p(const void *a, const void *b);
 static int cmp_score_p(const void *a, const void *b);
@@ -145,6 +168,32 @@ static heap_t *get_matches(const worker_args_t *worker_args);
 static matcher_pool_t *pool_create(unsigned worker_count);
 static void pool_destroy(matcher_pool_t *pool);
 static void *pool_worker_run(void *arg);
+
+static inline void active_list_init(active_list_t *list) {
+    list->indices = NULL;
+    list->count = 0;
+    list->capacity = 0;
+}
+
+static inline void active_list_destroy(active_list_t *list) {
+    free(list->indices);
+    active_list_init(list);
+}
+
+static __attribute__((noinline)) void active_list_grow(
+    active_list_t *list, unsigned needed
+) {
+    unsigned capacity = list->capacity ? list->capacity : 256;
+    while (capacity < needed) {
+        if (capacity > UINT32_MAX / 2) {
+            capacity = needed;
+            break;
+        }
+        capacity *= 2;
+    }
+    list->indices = xrealloc(list->indices, (size_t)capacity * sizeof(uint32_t));
+    list->capacity = capacity;
+}
 
 static void *pool_worker_run(void *arg) {
     pool_worker_t *worker = arg;
@@ -179,6 +228,8 @@ static matcher_pool_t *pool_create(unsigned worker_count) {
         worker->pool = pool;
         worker->result = NULL;
         commandt_score_scratch_init(&worker->scratch);
+        active_list_init(&worker->active);
+        worker->active_overflow = false;
         signal_init(&worker->go);
         signal_init(&worker->done);
         err = pthread_create(&worker->thread, NULL, pool_worker_run, worker);
@@ -205,6 +256,7 @@ static void pool_destroy(matcher_pool_t *pool) {
     for (unsigned i = 0; i < pool->worker_count; i++) {
         pthread_join(pool->workers[i].thread, NULL);
         commandt_score_scratch_destroy(&pool->workers[i].scratch);
+        active_list_destroy(&pool->workers[i].active);
         signal_destroy(&pool->workers[i].go);
         signal_destroy(&pool->workers[i].done);
     }
@@ -272,6 +324,10 @@ matcher_t *commandt_matcher_new(
         matcher->threads > 1 ? pool_create(matcher->threads - 1) : NULL;
     matcher->scratch = xmalloc(sizeof(score_scratch_t));
     commandt_score_scratch_init(matcher->scratch);
+    active_list_init(&matcher->active);
+    matcher->active_total = 0;
+    matcher->active_covered = 0;
+    matcher->active_valid = false;
 
     return matcher;
 }
@@ -280,6 +336,7 @@ void commandt_matcher_free(matcher_t *matcher) {
     // Note that we don't free the scanner here (the scanner's owner is
     // responsible for freeing it).
     pool_destroy(matcher->pool);
+    active_list_destroy(&matcher->active);
     commandt_score_scratch_destroy(matcher->scratch);
     free(matcher->scratch);
     if (matcher->haystacks && matcher->haystacks_size) {
@@ -367,12 +424,52 @@ result_t *commandt_matcher_run(matcher_t *matcher, const char *needle) {
             free((void *)matcher->last_needle);
             matcher->last_needle = NULL;
             matcher->last_needle_length = 0;
+            matcher->active_valid = false;
+            matcher->active_total = 0;
+            matcher->active_covered = 0;
         }
     }
 
+    bool narrowing = matcher->last_needle != NULL;
+    bool use_active = narrowing && needle_length > 0 && matcher->active_valid &&
+        matcher->active_covered > 0 &&
+        matcher->active_total <=
+            matcher->active_covered / ACTIVE_THRESHOLD_DIVISOR;
+    bool record_active = !use_active && needle_length > 0 && candidate_count > 0;
+    unsigned active_covered = use_active ? matcher->active_covered : 0;
+
+    unsigned work_count = use_active
+        ? matcher->active_total + (candidate_count - active_covered)
+        : candidate_count;
     unsigned worker_count = matcher->threads > 0 ? matcher->threads : 1;
-    if (candidate_count < THREAD_THRESHOLD) {
+    if (work_count < THREAD_THRESHOLD) {
         worker_count = 1;
+    }
+
+    // Per-worker cap when recording a fresh active list during a full scan.
+    // Once a worker's stripe clearly exceeds its share of the active-list
+    // threshold, it aborts recording and finishes in the plain scan loop so
+    // high-survival queries (like 1-2 character prefixes) avoid unnecessary
+    // writes and reallocations.
+    unsigned record_limit = 0;
+    if (record_active) {
+        unsigned max_total = candidate_count / ACTIVE_THRESHOLD_DIVISOR;
+        if (worker_count == 1) {
+            record_limit = max_total;
+        } else {
+            unsigned per_worker = (max_total / worker_count) * 2 + 64;
+            record_limit = per_worker < max_total ? per_worker : max_total;
+        }
+    }
+
+    // Clear background worker active counts before a single-threaded full scan
+    // so no stale indices from an earlier pooled run can survive into a later
+    // narrowing run.
+    matcher_pool_t *pool = matcher->pool;
+    if (!use_active && worker_count == 1 && pool) {
+        for (unsigned i = 0; i < pool->worker_count; i++) {
+            pool->workers[i].active.count = 0;
+        }
     }
 
     // Get unsorted matches.
@@ -385,18 +482,25 @@ result_t *commandt_matcher_run(matcher_t *matcher, const char *needle) {
     // a single thread (Neovim's main loop), the pool is quiescent on entry, so
     // we can publish each worker's arguments without a lock; the `go` post
     // carries the release barrier that makes them visible to the worker.
-    matcher_pool_t *pool = matcher->pool;
     for (unsigned i = 0; i + 1 < worker_count; i++) {
         pool_worker_t *worker = &pool->workers[i];
+        worker->active_overflow = false;
         worker->args.worker_count = worker_count;
         worker->args.worker_index = i;
         worker->args.matcher = matcher;
         worker->args.scratch = &worker->scratch;
+        worker->args.active = &worker->active;
         worker->args.ignore_case = ignore_case;
         worker->args.candidate_count = candidate_count;
+        worker->args.active_covered = active_covered;
+        worker->args.record_limit = record_limit;
+        worker->args.active_overflow = &worker->active_overflow;
+        worker->args.use_active = use_active;
+        worker->args.record_active = record_active;
         signal_post(&worker->go);
     }
 
+    bool main_overflow = false;
     {
         // Final stripe (`worker_index == worker_count - 1`) on the main thread.
         worker_args_t main_args = {
@@ -404,8 +508,14 @@ result_t *commandt_matcher_run(matcher_t *matcher, const char *needle) {
             .worker_index = worker_count - 1,
             .matcher = matcher,
             .scratch = matcher->scratch,
+            .active = &matcher->active,
             .ignore_case = ignore_case,
             .candidate_count = candidate_count,
+            .active_covered = active_covered,
+            .record_limit = record_limit,
+            .active_overflow = &main_overflow,
+            .use_active = use_active,
+            .record_active = record_active,
         };
         heap_t *heap = get_matches(&main_args);
         unsigned offset = matches_count;
@@ -427,6 +537,40 @@ result_t *commandt_matcher_run(matcher_t *matcher, const char *needle) {
             matches + offset, heap->entries, heap->count * sizeof(haystack_t *)
         );
         heap_free(heap);
+    }
+
+    if (use_active) {
+        unsigned total_active = matcher->active.count;
+        if (pool) {
+            for (unsigned i = 0; i < pool->worker_count; i++) {
+                total_active += pool->workers[i].active.count;
+            }
+        }
+        matcher->active_total = total_active;
+        matcher->active_covered = candidate_count;
+        matcher->active_valid = true;
+    } else if (record_active) {
+        bool overflow = main_overflow;
+        unsigned total_active = matcher->active.count;
+        for (unsigned i = 0; i + 1 < worker_count; i++) {
+            if (pool->workers[i].active_overflow) {
+                overflow = true;
+            }
+            total_active += pool->workers[i].active.count;
+        }
+        if (overflow) {
+            matcher->active_total = 0;
+            matcher->active_covered = 0;
+            matcher->active_valid = false;
+        } else {
+            matcher->active_total = total_active;
+            matcher->active_covered = candidate_count;
+            matcher->active_valid = true;
+        }
+    } else {
+        matcher->active_total = 0;
+        matcher->active_covered = 0;
+        matcher->active_valid = false;
     }
 
     unsigned count = matches_count;
@@ -494,11 +638,299 @@ static int cmp_score_p(const void *a, const void *b) {
     return commandt_cmp_score(a_haystack, b_haystack);
 }
 
+/**
+ * Evaluates a single candidate against the current query, updating `heap`,
+ * `threshold_p`, and `max_viable_length_p`. Returns `true` if the candidate
+ * remains viable for future query extensions (`haystack->score != 0.0f`), or
+ * `false` if it is a proven non-match (`haystack->score == 0.0f`).
+ */
+static inline __attribute__((always_inline)) bool evaluate_candidate(
+    haystack_t *haystack,
+    matcher_t *matcher,
+    score_scratch_t *scratch,
+    heap_t *heap,
+    bool ignore_case,
+    bool narrowing,
+    bool sort_by_score,
+    uint32_t needle_bitmask,
+    size_t needle_length,
+    unsigned limit,
+    float *threshold_p,
+    size_t *max_viable_length_p
+) {
+    // Run the bitmask prefilter before length pruning: `bitmask` sits in L1
+    // alongside `score`, so candidates missing a required letter avoid touching
+    // `scanner->candidates` and are permanently marked `0.0f` for subsequent
+    // query extensions.
+    if (needle_bitmask != 0) {
+        uint32_t bitmask = haystack->bitmask;
+        if (commandt_haystack_bitmask_computed(bitmask) &&
+            (needle_bitmask & bitmask) != needle_bitmask) {
+            haystack->score = 0.0f;
+            return false;
+        }
+    }
+
+    size_t max_viable_length = *max_viable_length_p;
+    if (max_viable_length != SIZE_MAX &&
+        haystack->candidate->length > max_viable_length) {
+        // We did not establish whether this candidate matches the current
+        // query. A stale zero would incorrectly mark it as a known non-match if
+        // the query is then extended.
+        if (!narrowing && haystack->score == 0.0f) {
+            haystack->score = UNSET_SCORE;
+        }
+        return true;
+    }
+
+    // A lone query dot can match any literal dot under the default or
+    // always-show policy; alphabetical ordering discards its numeric score.
+    // Keep using the scorer to initialize caches needed by later queries, and
+    // for never-show's whole-path filtering. The dot-index cache is not needed
+    // when hidden components are always allowed.
+    float threshold = *threshold_p;
+    if (!sort_by_score && needle_length == 1 && !matcher->never_show_dot_files &&
+        commandt_haystack_bitmask_computed(haystack->bitmask) &&
+        (matcher->always_show_dot_files ||
+         haystack->first_dot != UNSET_FIRST_DOT)) {
+        const str_t *candidate = haystack->candidate;
+        haystack->score =
+            memchr(candidate->contents, '.', candidate->length) ? 1.0f : 0.0f;
+    } else {
+        haystack->score = commandt_score_with_scratch(
+            haystack, matcher, ignore_case, threshold, scratch
+        );
+    }
+
+    if (haystack->score == 0.0f) {
+        return false;
+    }
+
+    // Alphabetical queries must select, not just display, results in
+    // alphabetical order. Equal positive scores make the heap use its
+    // alphabetical tiebreaker. Preserve negative exclusion scores.
+    if (!sort_by_score && haystack->score > 0.0f) {
+        haystack->score = 1.0f;
+    }
+
+    if (heap->count == limit) {
+        // Full heap: replace the worst entry (root) in place if this candidate
+        // beats it, avoiding an insert-then-extract.
+        if (commandt_cmp_score(haystack, HEAP_PEEK(heap)) < 0) {
+            heap_replace_top(heap, haystack);
+            if (sort_by_score) {
+                float new_threshold = HEAP_PEEK(heap)->score;
+                if (new_threshold > threshold) {
+                    *threshold_p = new_threshold;
+                    *max_viable_length_p = commandt_score_max_viable_length(
+                        needle_length, new_threshold
+                    );
+                }
+            }
+        }
+    } else {
+        heap_insert(heap, haystack);
+        if (sort_by_score && heap->count == limit) {
+            float new_threshold = HEAP_PEEK(heap)->score;
+            *threshold_p = new_threshold;
+            *max_viable_length_p =
+                commandt_score_max_viable_length(needle_length, new_threshold);
+        }
+    }
+
+    return true;
+}
+
+static __attribute__((noinline)) unsigned compact_active_list(
+    active_list_t *slot,
+    haystack_t *haystacks,
+    matcher_t *matcher,
+    score_scratch_t *scratch,
+    heap_t *heap,
+    bool ignore_case,
+    bool sort_by_score,
+    uint32_t needle_bitmask,
+    size_t needle_length,
+    unsigned limit,
+    float *threshold_p,
+    size_t *max_viable_length_p
+) {
+    uint32_t *indices = slot->indices;
+    unsigned in_count = slot->count;
+    unsigned out_count = 0;
+    float threshold = *threshold_p;
+    size_t max_viable_length = *max_viable_length_p;
+    for (unsigned j = 0; j < in_count; j++) {
+        uint32_t idx = indices[j];
+        haystack_t *haystack = haystacks + idx;
+        assert(haystack->score != 0.0f);
+        if (evaluate_candidate(
+                haystack,
+                matcher,
+                scratch,
+                heap,
+                ignore_case,
+                true,
+                sort_by_score,
+                needle_bitmask,
+                needle_length,
+                limit,
+                &threshold,
+                &max_viable_length
+            )) {
+            indices[out_count++] = idx;
+        }
+    }
+    *threshold_p = threshold;
+    *max_viable_length_p = max_viable_length;
+    slot->count = out_count;
+    return out_count;
+}
+
+static __attribute__((noinline)) void scan_tail_active(
+    active_list_t *active,
+    unsigned out_count,
+    unsigned start,
+    unsigned candidate_count,
+    unsigned worker_index,
+    unsigned worker_count,
+    unsigned chunk_size,
+    haystack_t *haystacks,
+    matcher_t *matcher,
+    score_scratch_t *scratch,
+    heap_t *heap,
+    bool ignore_case,
+    bool sort_by_score,
+    uint32_t needle_bitmask,
+    size_t needle_length,
+    unsigned limit,
+    float *threshold_p,
+    size_t *max_viable_length_p
+) {
+    uint32_t *active_indices = active->indices;
+    unsigned active_capacity = active->capacity;
+    float threshold = *threshold_p;
+    size_t max_viable_length = *max_viable_length_p;
+
+    for (unsigned chunk_start = start + worker_index * chunk_size;
+         chunk_start < candidate_count;
+         chunk_start += worker_count * chunk_size) {
+        unsigned chunk_end = chunk_start + chunk_size;
+        if (chunk_end > candidate_count) {
+            chunk_end = candidate_count;
+        }
+        for (unsigned i = chunk_start; i < chunk_end; i++) {
+            if (evaluate_candidate(
+                    haystacks + i,
+                    matcher,
+                    scratch,
+                    heap,
+                    ignore_case,
+                    true,
+                    sort_by_score,
+                    needle_bitmask,
+                    needle_length,
+                    limit,
+                    &threshold,
+                    &max_viable_length
+                )) {
+                if (__builtin_expect(out_count == active_capacity, 0)) {
+                    active_list_grow(active, out_count + 1);
+                    active_indices = active->indices;
+                    active_capacity = active->capacity;
+                }
+                active_indices[out_count++] = i;
+            }
+        }
+    }
+
+    *threshold_p = threshold;
+    *max_viable_length_p = max_viable_length;
+    active->count = out_count;
+}
+
+static __attribute__((noinline)) void scan_chunks_unrecorded(
+    unsigned first_index,
+    unsigned first_chunk_end,
+    unsigned next_chunk_start,
+    unsigned candidate_count,
+    unsigned worker_count,
+    unsigned chunk_size,
+    haystack_t *haystacks,
+    matcher_t *matcher,
+    score_scratch_t *scratch,
+    heap_t *heap,
+    bool ignore_case,
+    bool narrowing,
+    bool sort_by_score,
+    uint32_t needle_bitmask,
+    size_t needle_length,
+    unsigned limit,
+    float *threshold_p,
+    size_t *max_viable_length_p
+) {
+    float threshold = *threshold_p;
+    size_t max_viable_length = *max_viable_length_p;
+
+    for (unsigned i = first_index; i < first_chunk_end; i++) {
+        haystack_t *haystack = haystacks + i;
+        if (narrowing && haystack->score == 0.0f) {
+            continue;
+        }
+        evaluate_candidate(
+            haystack,
+            matcher,
+            scratch,
+            heap,
+            ignore_case,
+            narrowing,
+            sort_by_score,
+            needle_bitmask,
+            needle_length,
+            limit,
+            &threshold,
+            &max_viable_length
+        );
+    }
+
+    for (unsigned chunk_start = next_chunk_start; chunk_start < candidate_count;
+         chunk_start += worker_count * chunk_size) {
+        unsigned chunk_end = chunk_start + chunk_size;
+        if (chunk_end > candidate_count) {
+            chunk_end = candidate_count;
+        }
+        for (unsigned i = chunk_start; i < chunk_end; i++) {
+            haystack_t *haystack = haystacks + i;
+            if (narrowing && haystack->score == 0.0f) {
+                continue;
+            }
+            evaluate_candidate(
+                haystack,
+                matcher,
+                scratch,
+                heap,
+                ignore_case,
+                narrowing,
+                sort_by_score,
+                needle_bitmask,
+                needle_length,
+                limit,
+                &threshold,
+                &max_viable_length
+            );
+        }
+    }
+
+    *threshold_p = threshold;
+    *max_viable_length_p = max_viable_length;
+}
+
 static heap_t *get_matches(const worker_args_t *worker_args) {
     unsigned worker_count = worker_args->worker_count;
     unsigned worker_index = worker_args->worker_index;
     matcher_t *matcher = worker_args->matcher;
     score_scratch_t *scratch = worker_args->scratch;
+    active_list_t *active = worker_args->active;
     bool ignore_case = worker_args->ignore_case;
     unsigned candidate_count = worker_args->candidate_count;
     size_t needle_length = matcher->needle_length;
@@ -522,104 +954,173 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
     float threshold = 0.0f;
     size_t max_viable_length = SIZE_MAX;
 
-    // Each worker will process a chunk of 64 consecutive needles at a time in
-    // order maximize benefit of the CPU cache.
+    // Each worker will process a chunk of 64 consecutive candidates at a time
+    // in order to maximize benefit of the CPU cache.
     unsigned chunk_size = 64;
-    for (unsigned chunk_start = worker_index * chunk_size;
-         chunk_start < candidate_count;
-         chunk_start += worker_count * chunk_size) {
-        unsigned chunk_end = chunk_start + chunk_size;
-        if (chunk_end > candidate_count) {
-            chunk_end = candidate_count;
-        }
-        for (unsigned i = chunk_start; i < chunk_end; i++) {
-            haystack_t *haystack = haystacks + i;
-            if (narrowing && haystack->score == 0.0f) {
-                // Skip over this candidate because it didn't match last
-                // time and it can't match this time either.
-                continue;
-            }
 
-            // Run the bitmask prefilter before length pruning: `bitmask` sits
-            // in L1 alongside `score`, so candidates missing a required letter
-            // avoid touching `scanner->candidates` and are permanently marked
-            // `0.0f` for subsequent query extensions.
-            if (needle_bitmask != 0) {
-                uint32_t bitmask = haystack->bitmask;
-                if (commandt_haystack_bitmask_computed(bitmask) &&
-                    (needle_bitmask & bitmask) != needle_bitmask) {
-                    haystack->score = 0.0f;
+    if (worker_args->use_active) {
+        unsigned active_covered = worker_args->active_covered;
+        if (worker_count == 1 && matcher->pool) {
+            // Single-threaded active run: iterate every worker slot's active
+            // list plus the main slot sequentially on the calling thread
+            // without waking the pool.
+            matcher_pool_t *pool = matcher->pool;
+            for (unsigned w = 0; w < pool->worker_count; w++) {
+                if (pool->workers[w].active.count > 0) {
+                    compact_active_list(
+                        &pool->workers[w].active,
+                        haystacks,
+                        matcher,
+                        scratch,
+                        heap,
+                        ignore_case,
+                        sort_by_score,
+                        needle_bitmask,
+                        needle_length,
+                        limit,
+                        &threshold,
+                        &max_viable_length
+                    );
+                }
+            }
+        }
+
+        unsigned out_count = 0;
+        if (active->count > 0) {
+            out_count = compact_active_list(
+                active,
+                haystacks,
+                matcher,
+                scratch,
+                heap,
+                ignore_case,
+                sort_by_score,
+                needle_bitmask,
+                needle_length,
+                limit,
+                &threshold,
+                &max_viable_length
+            );
+        }
+
+        if (active_covered < candidate_count) {
+            scan_tail_active(
+                active,
+                out_count,
+                active_covered,
+                candidate_count,
+                worker_index,
+                worker_count,
+                chunk_size,
+                haystacks,
+                matcher,
+                scratch,
+                heap,
+                ignore_case,
+                sort_by_score,
+                needle_bitmask,
+                needle_length,
+                limit,
+                &threshold,
+                &max_viable_length
+            );
+        }
+
+        return heap;
+    }
+
+    if (worker_args->record_active) {
+        uint32_t *active_indices = active->indices;
+        unsigned active_capacity = active->capacity;
+        unsigned active_count = 0;
+        unsigned record_limit = worker_args->record_limit;
+
+        for (unsigned chunk_start = worker_index * chunk_size;
+             chunk_start < candidate_count;
+             chunk_start += worker_count * chunk_size) {
+            unsigned chunk_end = chunk_start + chunk_size;
+            if (chunk_end > candidate_count) {
+                chunk_end = candidate_count;
+            }
+            for (unsigned i = chunk_start; i < chunk_end; i++) {
+                haystack_t *haystack = haystacks + i;
+                if (narrowing && haystack->score == 0.0f) {
+                    // Skip over this candidate because it didn't match last
+                    // time and it can't match this time either.
                     continue;
                 }
-            }
-
-            if (max_viable_length != SIZE_MAX &&
-                haystack->candidate->length > max_viable_length) {
-                // We did not establish whether this candidate matches the
-                // current query. A stale zero would incorrectly mark it
-                // as a known non-match if the query is then extended.
-                if (!narrowing && haystack->score == 0.0f) {
-                    haystack->score = UNSET_SCORE;
-                }
-                continue;
-            }
-
-            // A lone query dot can match any literal dot under the default or
-            // always-show policy; alphabetical ordering discards its numeric
-            // score. Keep using the scorer to initialize caches needed by later
-            // queries, and for never-show's whole-path filtering. The dot-index
-            // cache is not needed when hidden components are always allowed.
-            if (!sort_by_score && needle_length == 1 &&
-                !matcher->never_show_dot_files &&
-                commandt_haystack_bitmask_computed(haystack->bitmask) &&
-                (matcher->always_show_dot_files ||
-                 haystack->first_dot != UNSET_FIRST_DOT)) {
-                const str_t *candidate = haystack->candidate;
-                haystack->score =
-                    memchr(candidate->contents, '.', candidate->length) ? 1.0f
-                                                                        : 0.0f;
-            } else {
-                haystack->score = commandt_score_with_scratch(
-                    haystack, matcher, ignore_case, threshold, scratch
-                );
-            }
-
-            if (haystack->score == 0.0f) {
-                continue;
-            }
-
-            // Alphabetical queries must select, not just display, results in
-            // alphabetical order. Equal positive scores make the heap use its
-            // alphabetical tiebreaker. Preserve negative exclusion scores.
-            if (!sort_by_score && haystack->score > 0.0f) {
-                haystack->score = 1.0f;
-            }
-
-            if (heap->count == limit) {
-                // Full heap: replace the worst entry (root) in place if this
-                // candidate beats it, avoiding an insert-then-extract.
-                if (commandt_cmp_score(haystack, HEAP_PEEK(heap)) < 0) {
-                    heap_replace_top(heap, haystack);
-                    if (sort_by_score) {
-                        float new_threshold = HEAP_PEEK(heap)->score;
-                        if (new_threshold > threshold) {
-                            threshold = new_threshold;
-                            max_viable_length = commandt_score_max_viable_length(
-                                needle_length, threshold
-                            );
-                        }
+                if (evaluate_candidate(
+                        haystack,
+                        matcher,
+                        scratch,
+                        heap,
+                        ignore_case,
+                        narrowing,
+                        sort_by_score,
+                        needle_bitmask,
+                        needle_length,
+                        limit,
+                        &threshold,
+                        &max_viable_length
+                    )) {
+                    if (__builtin_expect(active_count >= record_limit, 0)) {
+                        active->count = 0;
+                        *worker_args->active_overflow = true;
+                        scan_chunks_unrecorded(
+                            i + 1,
+                            chunk_end,
+                            chunk_start + worker_count * chunk_size,
+                            candidate_count,
+                            worker_count,
+                            chunk_size,
+                            haystacks,
+                            matcher,
+                            scratch,
+                            heap,
+                            ignore_case,
+                            narrowing,
+                            sort_by_score,
+                            needle_bitmask,
+                            needle_length,
+                            limit,
+                            &threshold,
+                            &max_viable_length
+                        );
+                        return heap;
                     }
-                }
-            } else {
-                heap_insert(heap, haystack);
-                if (sort_by_score && heap->count == limit) {
-                    threshold = HEAP_PEEK(heap)->score;
-                    max_viable_length =
-                        commandt_score_max_viable_length(needle_length, threshold);
+                    if (__builtin_expect(active_count == active_capacity, 0)) {
+                        active_list_grow(active, active_count + 1);
+                        active_indices = active->indices;
+                        active_capacity = active->capacity;
+                    }
+                    active_indices[active_count++] = i;
                 }
             }
         }
+        active->count = active_count;
+        return heap;
     }
+
+    scan_chunks_unrecorded(
+        0,
+        0,
+        worker_index * chunk_size,
+        candidate_count,
+        worker_count,
+        chunk_size,
+        haystacks,
+        matcher,
+        scratch,
+        heap,
+        ignore_case,
+        narrowing,
+        sort_by_score,
+        needle_bitmask,
+        needle_length,
+        limit,
+        &threshold,
+        &max_viable_length
+    );
 
     return heap;
 }

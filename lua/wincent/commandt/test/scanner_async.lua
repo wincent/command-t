@@ -409,5 +409,90 @@ describe('scanner_new_exec_async', function()
       expect(match_all(single, 'ab')).to_equal(expected_completed)
       expect(match_all(pooled, 'ab')).to_equal(expected_completed)
     end)
+
+    it('handles streaming tail growth across active-list single-threaded and pooled transitions', function()
+      fifo = os.tmpname()
+      os.remove(fifo)
+      local status = os.execute('mkfifo ' .. fifo)
+      if status ~= 0 and status ~= true then
+        error('mkfifo failed')
+      end
+
+      scanner = retain(scanner_new_exec_async('cat ' .. fifo, 0, 4096))
+      writer = assert(io.open(fifo, 'r+'))
+      local single = retain(matcher_new(scanner, { height = 4, threads = 1 }))
+      local pooled = retain(matcher_new(scanner, { height = 4, threads = 4 }))
+      local paths = {}
+
+      local function feed(tokens)
+        for _, token in ipairs(tokens) do
+          writer:write(token, '\0')
+          paths[#paths + 1] = token
+        end
+        writer:flush()
+        wait_until(function()
+          return c.commandt_scanner_count_snapshot(scanner) == #paths
+        end, 'streaming snapshot did not reach ' .. #paths)
+      end
+
+      local function assert_agrees(query)
+        local fresh = copy_matcher(paths, { height = 4, threads = 1 })
+        local expected = match_all(fresh, query)
+        expect(match_all(single, query)).to_equal(expected)
+        expect(match_all(pooled, query)).to_equal(expected)
+      end
+
+      -- Batch 1: 1,500 candidates, only 20 match "ab" (pooled full scan builds
+      -- a compact active list across all 4 workers, then narrows < 1,000).
+      local batch1 = {}
+      for i = 1, 1500 do
+        batch1[i] = string.format('0000-%04d', i)
+      end
+      for k = 0, 19 do
+        batch1[1 + k * 64] = string.format('z%02d/ab', k)
+      end
+      feed(batch1)
+
+      assert_agrees('ab')
+      -- Active count is 20 (< 1,000): runs single-threaded active compaction.
+      assert_agrees('ab')
+
+      -- Batch 2: 200 more candidates (work_count = 20 + 200 < 1,000 -> stays
+      -- single-threaded active mode while scanning newly arrived tail).
+      local batch2 = {}
+      for i = 1, 200 do
+        batch2[i] = string.format('1111-%04d', i)
+      end
+      batch2[50] = 'ab'
+      batch2[150] = 'abc-early'
+      feed(batch2)
+      assert_agrees('ab')
+
+      -- Batch 3: 1,100 more candidates (work_count = 22 + 1,100 >= 1,000 ->
+      -- transitions back to pooled active mode with parallel tail scan).
+      local batch3 = {}
+      for i = 1, 1100 do
+        batch3[i] = string.format('2222-%04d', i)
+      end
+      batch3[65] = 'abc' -- Background worker stripe in the new tail.
+      batch3[129] = 'abcd-worker' -- Another background worker stripe.
+      feed(batch3)
+      assert_agrees('ab')
+
+      -- Narrow down below THREAD_THRESHOLD again, then stream more tail items
+      -- and narrow further to verify all slots stay disjoint and complete.
+      assert_agrees('abc')
+      feed({ '3333-0001', 'abcd', '3333-0002' })
+      assert_agrees('abcd')
+      assert_agrees('abcde')
+      -- Zero active + newly streamed match on repeated query.
+      feed({ 'abcde-late' })
+      assert_agrees('abcde')
+
+      writer:close()
+      writer = nil
+      wait_until_done(scanner)
+      assert_agrees('ab')
+    end)
   end)
 end)

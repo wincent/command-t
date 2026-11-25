@@ -184,6 +184,19 @@ typedef struct score_scratch score_scratch_t;
 /**
  * @internal
  *
+ * Compact list of candidate indices with `haystack->score != 0.0f` from the
+ * previous run, used to avoid rescanning proven non-matches on narrowing
+ * queries.
+ */
+typedef struct {
+    uint32_t *indices;
+    unsigned count;
+    unsigned capacity;
+} active_list_t;
+
+/**
+ * @internal
+ *
  * The matcher's instance state.
  */
 typedef struct {
@@ -242,6 +255,19 @@ typedef struct {
      * workers each own their own scratch inside `pool_worker_t`).
      */
     score_scratch_t *scratch;
+
+    /**
+     * Compact active-candidate tracking for narrowing queries. `active` holds
+     * the calling thread's stripe (background workers each own their own
+     * `active_list_t` inside `pool_worker_t`). When `active_valid` is true, the
+     * union of all per-slot active lists is a disjoint partition of every
+     * candidate in `[0, active_covered)` with `score != 0.0f`, and
+     * `active_total` is their combined count.
+     */
+    active_list_t active;
+    unsigned active_total;
+    unsigned active_covered;
+    bool active_valid;
 } matcher_t;
 
 typedef struct {
