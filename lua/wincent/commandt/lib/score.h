@@ -11,8 +11,14 @@
 #include <stddef.h> /* for size_t */
 #include <stdint.h> /* for uint32_t */
 
-#include "commandt.h" /* for haystack_t, matcher_t, score_scratch_t */
+#include "commandt.h" /* for COMMANDT_EXPORT, haystack_t, matcher_t, score_scratch_t */
 #include "str.h" /* for str_t */
+
+#ifdef COMMANDT_TEST
+#define COMMANDT_TEST_EXPORT COMMANDT_EXPORT
+#else
+#define COMMANDT_TEST_EXPORT
+#endif
 
 // Needle masks use bits 0..30; bit 31 is reserved for HAYSTACK_BITMASK_COMPUTED
 // so that a needle mask never equals UNSET_NEEDLE_BITMASK (UINT32_MAX) and
@@ -115,7 +121,9 @@ float commandt_score_with_scratch(
  * An admissible upper bound on the score that any candidate of length
  * `candidate_length` could achieve for a needle of length `needle_length`.
  */
-float commandt_score_upper_bound(size_t needle_length, size_t candidate_length);
+COMMANDT_TEST_EXPORT float commandt_score_upper_bound(
+    size_t needle_length, size_t candidate_length
+);
 
 /**
  * Returns the largest candidate length whose `commandt_score_upper_bound()`
@@ -124,6 +132,7 @@ float commandt_score_upper_bound(size_t needle_length, size_t candidate_length);
  * Any non-empty candidate longer than the returned value cannot displace an
  * entry at `threshold` and may be skipped without scoring.
  */
-size_t commandt_score_max_viable_length(size_t needle_length, float threshold);
+COMMANDT_TEST_EXPORT size_t
+    commandt_score_max_viable_length(size_t needle_length, float threshold);
 
 #endif

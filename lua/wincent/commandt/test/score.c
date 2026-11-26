@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#define COMMANDT_TEST
 #include "score.h"
 
 #include <string.h> /* for strlen() */
@@ -31,7 +32,7 @@ static void *counted_calloc(size_t count, size_t size) {
 #undef commandt_xmalloc
 #undef commandt_xcalloc
 
-unsigned commandt_test_allocation_count(void) {
+COMMANDT_EXPORT unsigned commandt_test_allocation_count(void) {
     return allocation_count;
 }
 
@@ -45,7 +46,7 @@ static uint32_t test_needle_bitmask(const char *needle, size_t length) {
 
 // Test-only FFI adapter. Each call starts with fresh candidate state and disables
 // threshold pruning. The caller normalizes the query when ignore_case is true.
-float commandt_test_score(
+COMMANDT_EXPORT float commandt_test_score(
     const char *candidate,
     const char *needle,
     bool ignore_case,
@@ -80,7 +81,7 @@ float commandt_test_score(
 // Warmed test-only FFI adapter: warms candidate caches with an empty query,
 // then scores via `commandt_score_with_scratch()` using a reusable scratch
 // buffer and normalized needle bitmask.
-float commandt_test_score_warmed(
+COMMANDT_EXPORT float commandt_test_score_warmed(
     const char *candidate,
     const char *needle,
     bool ignore_case,

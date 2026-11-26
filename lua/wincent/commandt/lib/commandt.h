@@ -13,6 +13,17 @@
 #include "heap.h" /* for heap_entry_t, heap_t */
 #include "str.h" /* for str_t */
 
+// Mark FFI entry points declared in `lua/wincent/commandt/private/lib/c.lua`
+// (and test-only FFI entry points) so `-fvisibility=hidden` keeps all internal
+// symbols private to the shared library.
+#if defined(_WIN32)
+#define COMMANDT_EXPORT __declspec(dllexport)
+#elif defined(__GNUC__) || defined(__clang__)
+#define COMMANDT_EXPORT __attribute__((visibility("default")))
+#else
+#define COMMANDT_EXPORT
+#endif
+
 // Sentinel values for haystack_t.first_dot.
 #define UNSET_FIRST_DOT (-2)
 #define NO_FORBIDDEN_DOT (-1)
@@ -311,11 +322,11 @@ typedef struct {
  * Wrapper around `clock_gettime()`, because Lua's own `os.time()` only returns
  * integral numbers of seconds.
  */
-benchmark_t commandt_epoch();
+COMMANDT_EXPORT benchmark_t commandt_epoch();
 
 /**
  * Return number of processors on the current machine.
  */
-unsigned commandt_processors();
+COMMANDT_EXPORT unsigned commandt_processors();
 
 #endif

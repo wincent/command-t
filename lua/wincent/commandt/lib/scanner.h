@@ -6,7 +6,7 @@
 #ifndef SCANNER_H
 #define SCANNER_H
 
-#include "commandt.h" /* for scanner_t */
+#include "commandt.h" /* for COMMANDT_EXPORT, scanner_t */
 #include "str.h" /* for str_t */
 
 // Define short names for convenience, but all external symbols need prefixes.
@@ -31,7 +31,7 @@ static inline unsigned scanner_count_snapshot(const scanner_t *scanner) {
 }
 
 // Exported wrapper for FFI callers; C callers use the inline helper above.
-unsigned commandt_scanner_count_snapshot(const scanner_t *scanner);
+COMMANDT_EXPORT unsigned commandt_scanner_count_snapshot(const scanner_t *scanner);
 
 /**
  * Create a new `scanner_t` struct initialized with `candidates`.
@@ -39,7 +39,7 @@ unsigned commandt_scanner_count_snapshot(const scanner_t *scanner);
  * Copies are made of `candidates`. The caller should call `scanner_free()` when
  * done.
  */
-scanner_t *scanner_new_copy(const char **candidates, unsigned count);
+COMMANDT_EXPORT scanner_t *scanner_new_copy(const char **candidates, unsigned count);
 
 /**
  * Blocking wrapper around `scanner_new_exec_async()` followed by
@@ -50,7 +50,9 @@ scanner_t *scanner_new_copy(const char **candidates, unsigned count);
  * 0, but for commands such as `find .` which prefix all paths with "./", `drop`
  * would be 2.
  */
-scanner_t *scanner_new_exec(const char *command, unsigned drop, unsigned max_files);
+COMMANDT_EXPORT scanner_t *scanner_new_exec(
+    const char *command, unsigned drop, unsigned max_files
+);
 
 /**
  * Run the NUL-terminated shell `command` and produce candidates on a background
@@ -59,7 +61,7 @@ scanner_t *scanner_new_exec(const char *command, unsigned drop, unsigned max_fil
  * `scanner_wait()` to block until production finishes. `scanner_free()` also
  * calls `scanner_stop()`.
  */
-scanner_t *scanner_new_exec_async(
+COMMANDT_EXPORT scanner_t *scanner_new_exec_async(
     const char *command, unsigned drop, unsigned max_files
 );
 
@@ -67,7 +69,7 @@ scanner_t *scanner_new_exec_async(
  * Stop an async scanner: unblock and join its producer thread, reap the child,
  * and close the pipe. A no-op for non-async scanners, and idempotent.
  */
-void scanner_stop(scanner_t *scanner);
+COMMANDT_EXPORT void scanner_stop(scanner_t *scanner);
 
 /**
  * Block until production finishes, then perform the same cleanup as
@@ -78,13 +80,13 @@ void scanner_stop(scanner_t *scanner);
  * on the owning thread, without concurrent lifecycle operations. Intended for
  * benchmarks, not Neovim's main loop.
  */
-void scanner_wait(scanner_t *scanner);
+COMMANDT_EXPORT void scanner_wait(scanner_t *scanner);
 
 /**
  * Whether an async scanner has finished producing candidates. Always true for
  * non-async scanners.
  */
-bool scanner_done(scanner_t *scanner);
+COMMANDT_EXPORT bool scanner_done(scanner_t *scanner);
 
 /**
  * Create a new `scanner_t` struct initialized with `candidates` provided by
@@ -93,7 +95,7 @@ bool scanner_done(scanner_t *scanner);
  * Does not take ownership of the memory (the caller is responsible for keeping
  * the `candidates` memory alive and freeing it).
  */
-scanner_t *scanner_new_str(str_t *candidates, unsigned count);
+COMMANDT_EXPORT scanner_t *scanner_new_str(str_t *candidates, unsigned count);
 
 /**
  * Create a `scanner_t` struct initialized with the provide values.
@@ -113,6 +115,6 @@ scanner_t *scanner_new(
 /**
  * Frees a previously created `scanner_t` structure.
  */
-void scanner_free(scanner_t *scanner);
+COMMANDT_EXPORT void scanner_free(scanner_t *scanner);
 
 #endif

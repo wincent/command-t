@@ -16,6 +16,7 @@
 
 #include <stddef.h> /* for size_t */
 
+#include "commandt.h" /* for COMMANDT_EXPORT */
 #include "str.h" /* for str_t */
 
 // TODO: Either use uint8_t for both requests and responses, or char for both.
@@ -73,9 +74,9 @@ typedef struct {
     const char *error;
 } watchman_watch_project_t;
 
-int commandt_watchman_connect(const char *socket_path);
+COMMANDT_EXPORT int commandt_watchman_connect(const char *socket_path);
 
-int commandt_watchman_disconnect(int socket);
+COMMANDT_EXPORT int commandt_watchman_disconnect(int socket);
 
 /**
  * Equivalent to:
@@ -98,19 +99,21 @@ int commandt_watchman_disconnect(int socket);
  * copies.  As such, if you need to access those strings after a call to
  * `commandt_watchman_query_free()`, you must make a copy.
  */
-watchman_query_t *commandt_watchman_query(
+COMMANDT_EXPORT watchman_query_t *commandt_watchman_query(
     const char *root, const char *relative_root, int socket
 );
 
-void commandt_watchman_query_free(watchman_query_t *result);
+COMMANDT_EXPORT void commandt_watchman_query_free(watchman_query_t *result);
 
 /**
  * Equivalent to `watchman watch-project /path/to/root`.
  */
-watchman_watch_project_t *commandt_watchman_watch_project(
+COMMANDT_EXPORT watchman_watch_project_t *commandt_watchman_watch_project(
     const char *root, int socket
 );
 
-void commandt_watchman_watch_project_free(watchman_watch_project_t *result);
+COMMANDT_EXPORT void commandt_watchman_watch_project_free(
+    watchman_watch_project_t *result
+);
 
 #endif

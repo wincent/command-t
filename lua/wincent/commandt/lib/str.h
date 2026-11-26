@@ -15,7 +15,6 @@
 // Define short names for convenience, but all external symbols need prefixes.
 #define str_new_copy commandt_str_new_copy
 #define str_new_size commandt_str_new_size
-#define str_init commandt_str_init
 #define str_init_copy commandt_str_init_copy
 #define str_append commandt_str_append
 #define str_append_char commandt_str_append_char
@@ -24,8 +23,13 @@
 #define str_free commandt_str_free
 #define str_c_string commandt_str_c_string
 
+#include <assert.h> /* for assert() */
+#include <limits.h> /* for SSIZE_MAX */
 #include <stddef.h> /* for size_t */
 #include <sys/types.h> /* for ssize_t */
+
+// Special `capacity` value to flag a `str_t` as having been "slab" allocated.
+#define STR_SLAB_ALLOCATION (-1)
 
 typedef struct {
     const char *contents;
@@ -65,7 +69,12 @@ str_t *str_new_size(size_t length);
  * buffer (in this case, it need not even call `str_free()` on the individual
  * strings; it will be a no-op anyway).
  */
-void str_init(str_t *str, const char *source, size_t length);
+static inline void str_init(str_t *str, const char *source, size_t length) {
+    assert(length < SSIZE_MAX);
+    str->contents = source;
+    str->length = length;
+    str->capacity = STR_SLAB_ALLOCATION;
+}
 
 /**
  * Similar to `str_init()`, but _does_ copy the string. Not intended for use

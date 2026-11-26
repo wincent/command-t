@@ -8,7 +8,7 @@
 
 #include <stdbool.h> /* for bool */
 
-#include "commandt.h" /* for matcher_t */
+#include "commandt.h" /* for COMMANDT_EXPORT, matcher_t */
 #include "str.h" /* for str_t */
 
 // TODO: may later want to return highlight positions as well
@@ -24,7 +24,7 @@ typedef struct {
  * The caller should dispose of the returned matcher with a call to
  * `commandt_matcher_free()`.
  */
-matcher_t *commandt_matcher_new(
+COMMANDT_EXPORT matcher_t *commandt_matcher_new(
     scanner_t *scanner,
     bool always_show_dot_files,
     bool ignore_case,
@@ -44,15 +44,15 @@ matcher_t *commandt_matcher_new(
  * Frees a previously allocated matcher. Note that the associated scanner should
  * be freed separately.
  */
-void commandt_matcher_free(matcher_t *matcher);
+COMMANDT_EXPORT void commandt_matcher_free(matcher_t *matcher);
 
 /**
  * It is the responsibility of the caller to free the results struct by calling
  * `commandt_result_free()`.
  */
-result_t *commandt_matcher_run(matcher_t *matcher, const char *needle);
+COMMANDT_EXPORT result_t *commandt_matcher_run(matcher_t *matcher, const char *needle);
 
-void commandt_result_free(result_t *results);
+COMMANDT_EXPORT void commandt_result_free(result_t *results);
 
 // TODO: figure out whether I can safely drop the `commandt_` prefixes to these
 // functions... (or whether we should be _adding_ more prefixes to other places

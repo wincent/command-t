@@ -8,7 +8,7 @@
 
 #include <stddef.h> /* for size_t */
 
-#include "commandt.h" /* for scanner_t */
+#include "commandt.h" /* for COMMANDT_EXPORT, scanner_t */
 #include "str.h" /* for str_t */
 
 typedef struct {
@@ -50,6 +50,8 @@ find_result_t *commandt_find(const char *directory, unsigned max_files);
  * new scanner takes ownership of the resources, which means you should call
  * `scanner_free()` on it.
  */
-scanner_t *commandt_file_scanner(const char *directory, unsigned max_files);
+COMMANDT_EXPORT scanner_t *commandt_file_scanner(
+    const char *directory, unsigned max_files
+);
 
 #endif

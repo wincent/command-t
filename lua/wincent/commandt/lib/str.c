@@ -16,9 +16,6 @@
 // which can help to avoid subsequent allocations.
 #define STR_OVERALLOC 256
 
-// Special `capacity` value to flag a `str_t` as having been "slab" allocated.
-#define SLAB_ALLOCATION (-1)
-
 #define NULL_PADDING 1
 
 str_t *str_new_copy(const char *source, size_t length) {
@@ -43,13 +40,6 @@ str_t *str_new_size(size_t length) {
     return str;
 }
 
-void str_init(str_t *str, const char *source, size_t length) {
-    assert(length < SSIZE_MAX);
-    str->contents = source;
-    str->length = length;
-    str->capacity = SLAB_ALLOCATION;
-}
-
 void str_init_copy(str_t *str, const char *source, size_t length) {
     assert(length < SSIZE_MAX);
     str->contents = xmalloc(length + NULL_PADDING);
@@ -61,7 +51,7 @@ void str_init_copy(str_t *str, const char *source, size_t length) {
 }
 
 void str_append(str_t *str, const char *source, size_t length) {
-    assert(str->capacity != SLAB_ALLOCATION);
+    assert(str->capacity != STR_SLAB_ALLOCATION);
     size_t new_length = str->length + length;
     assert(new_length + NULL_PADDING < SSIZE_MAX);
     if (str->capacity < (ssize_t)(new_length + NULL_PADDING)) {
@@ -75,7 +65,7 @@ void str_append(str_t *str, const char *source, size_t length) {
 }
 
 void str_append_char(str_t *str, char c) {
-    assert(str->capacity != SLAB_ALLOCATION);
+    assert(str->capacity != STR_SLAB_ALLOCATION);
     size_t new_length = str->length + 1;
     assert(new_length + NULL_PADDING < SSIZE_MAX);
     if (str->capacity < (ssize_t)(new_length + NULL_PADDING)) {
@@ -101,7 +91,7 @@ void str_truncate(str_t *str, size_t length) {
 void str_free(str_t *str) {
     // If we were part of a "slab" allocation, do nothing. We should get freed
     // automatically when our slab gets freed.
-    if (str->capacity != SLAB_ALLOCATION) {
+    if (str->capacity != STR_SLAB_ALLOCATION) {
         free((void *)str->contents);
         free(str);
     }

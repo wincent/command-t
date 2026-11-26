@@ -5,9 +5,6 @@ SHELL := /bin/bash
 
 CCFLAGS ?= -std=gnu17 -march=native -mtune=native -Wall -Wextra -Wno-unused-parameter
 
-# Allow augmentation from the command-line with CFLAGS:
-CCFLAGS += $(CFLAGS)
-
 LBITS := $(shell getconf LONG_BIT)
 ifeq ($(LBITS),64)
 	# 128 M candidates.
@@ -22,10 +19,10 @@ ifdef DEBUG
 	CCFLAGS += -DDEBUG -g -O0
 else
 	ifdef PROFILE
-		CCFLAGS += -DNDEBUG -g -O3 -ffast-math
+		CCFLAGS += -DNDEBUG -g -O3 -ffast-math -flto
 	else
 		# As per `man 3 assert`, defining `NDEBUG` elides all `assert()` macros.
-		CCFLAGS += -DNDEBUG -O3 -ffast-math
+		CCFLAGS += -DNDEBUG -O3 -ffast-math -flto
 	endif
 endif
 
@@ -34,6 +31,7 @@ ifeq ($(OS),Windows_NT)
 	CCFLAGS += -DWIN32
 	DLLEXT := dll
 else
+	CCFLAGS += -fvisibility=hidden
 	DLLEXT := so
 	UNAME := $(shell uname -s)
 	ifeq ($(UNAME),Darwin)
@@ -45,6 +43,9 @@ else
 		CCFLAGS += -DLINUX -pthread
 	endif
 endif
+
+# Allow augmentation or overrides from the command-line with CFLAGS:
+CCFLAGS += $(CFLAGS)
 
 LIBS = -lpthread
 HDRS = $(wildcard *.h)
