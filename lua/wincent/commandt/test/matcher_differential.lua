@@ -725,4 +725,62 @@ describe('matcher differential tests', function()
       end
     end
   )
+
+  it('preserves candidate bitmasks after cold early dot-file rejection', function()
+    local paths = { '.git/config', '.github/workflows/ci.yml', 'a/.hidden/file', 'src/config.lua' }
+
+    local default_matcher = get_matcher(paths, { height = #paths })
+    for _, query in ipairs({ 'config', '.config', '.yml', 'c', '.f', '' }) do
+      local fresh = get_matcher(paths, { height = #paths })
+      expect(default_matcher.match(query)).to_equal(fresh.match(query))
+    end
+
+    local never_matcher = get_matcher(paths, { height = #paths, never_show_dot_files = true })
+    for _, query in ipairs({ 'a', 'config', '.config', '' }) do
+      local fresh = get_matcher(paths, { height = #paths, never_show_dot_files = true })
+      expect(never_matcher.match(query)).to_equal(fresh.match(query))
+    end
+  end)
+
+  it('keeps threshold-pruned single-character candidates available for ties and query extensions', function()
+    local paths = {
+      'a123456789',
+      'xa23456789',
+      'xx/a456789',
+      'yy/a456789',
+      'xxxxa56789',
+      'xx/ax56789',
+      'bb/cc56789',
+    }
+    local unpruned = get_matcher(paths, { height = #paths })
+    local top_one = get_matcher(paths, { height = 1 })
+    local top_three = get_matcher(paths, { height = 3 })
+
+    top_one.match('')
+    top_three.match('')
+
+    local all_a = unpruned.match('a')
+    expect(top_one.match('a')).to_equal({ all_a[1] })
+    expect(top_three.match('a')).to_equal({ all_a[1], all_a[2], all_a[3] })
+
+    -- Extending 'a' -> 'ax' must still recover 'xx/ax56789', which was pruned
+    -- on 'a' after j <= 1 failed to beat threshold.
+    expect(top_one.match('ax')).to_equal({ 'xx/ax56789' })
+    expect(top_three.match('ax')).to_equal({ 'xx/ax56789' })
+  end)
+
+  it('does not false-match non-letter ASCII bytes in case-insensitive mode', function()
+    local paths = { 'foo[0.txt', 'foo{0.txt', 'bar@1.txt', 'bar`1.txt', 'baz]2.txt', 'baz}2.txt' }
+    local cold = get_matcher(paths, { height = #paths, ignore_case = true, smart_case = true })
+    local warmed = get_matcher(paths, { height = #paths, ignore_case = true, smart_case = true })
+
+    warmed.match('')
+    for _, query in ipairs({ '{', '[', '`', '@', '}', ']', '{0', '[0', '`1', '@1' }) do
+      local fresh = get_matcher(paths, { height = #paths, ignore_case = true, smart_case = true })
+      local expected = fresh.match(query)
+      expect(#expected).to_be(1)
+      expect(cold.match(query)).to_equal(expected)
+      expect(warmed.match(query)).to_equal(expected)
+    end
+  end)
 end)

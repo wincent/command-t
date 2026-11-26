@@ -12,6 +12,7 @@
 #include <stdio.h> /* for fprintf(), stdout */
 #endif
 #include <stdlib.h> /* for NULL, free() */
+#include <string.h> /* for memchr() */
 
 #include "xmalloc.h" /* for xcalloc(), xmalloc() */
 
@@ -129,8 +130,18 @@ static __attribute__((noinline)) void score_scratch_grow_rightmost(
 #define SCORE_CELL_CAP 16384
 #endif
 
+// Slack factor applied to `commandt_score_upper_bound()` and early-exit bounds
+// to avoid false pruning from floating-point rounding in the scorer (including
+// under `-ffast-math`).
+#define SCORE_UPPER_BOUND_SLACK 1.0e-4f
+
 static inline char downcase(char c) {
     return c >= 'A' && c <= 'Z' ? (char)(c | 0x20) : c;
+}
+
+static inline unsigned char ascii_fold_mask(bool ignore_case, unsigned char target) {
+    assert(!(ignore_case && target >= 'A' && target <= 'Z'));
+    return (ignore_case && target >= 'a' && target <= 'z') ? 0x20u : 0u;
 }
 
 // Index of the leftmost "forbidden" dot (a "." at index 0 or after a "/"), or
@@ -282,13 +293,10 @@ static float score_greedy(
     size_t last = 0;
     size_t pos = 0;
     for (size_t i = 0; i < needle_length; i++) {
-        char nc = needle[i];
-        while (pos < haystack_len) {
-            char c = haystack[pos];
-            char lower = c >= 'A' && c <= 'Z' ? (char)(c | 0x20) : c;
-            if ((ignore_case ? lower : c) == nc) {
-                break;
-            }
+        unsigned char target = (unsigned char)needle[i];
+        unsigned char fold_mask = ascii_fold_mask(ignore_case, target);
+        while (pos < haystack_len &&
+               ((unsigned char)haystack[pos] | fold_mask) != target) {
             pos++;
         }
         // The needle is a subsequence of the haystack (the pre-scan proved it),
@@ -322,11 +330,11 @@ static float score_greedy_with_dots(
     size_t pos = 0;
     *valid = false;
     for (size_t i = 0; i < needle_length; i++) {
-        char needle_char = needle[i];
+        unsigned char target = (unsigned char)needle[i];
+        unsigned char fold_mask = ascii_fold_mask(ignore_case, target);
         while (pos < limit) {
             char c = haystack[pos];
-            char compared = ignore_case ? downcase(c) : c;
-            bool matches = compared == needle_char;
+            bool matches = ((unsigned char)c | fold_mask) == target;
             if (c == '.' && (pos == 0 || haystack[pos - 1] == '/') && !matches) {
                 return 0.0f;
             }
@@ -480,10 +488,10 @@ static __attribute__((noinline)) float score_with_dots(
     if (needle_0 != '.' && (size_t)forbidden[0] < row_end) {
         row_end = forbidden[0];
     }
+    unsigned char target_0 = (unsigned char)needle_0;
+    unsigned char fold_0 = ascii_fold_mask(ignore_case, target_0);
     for (size_t j = 0; j <= row_end; j++) {
-        char d = haystack[j];
-        char compared = ignore_case ? downcase(d) : d;
-        if (compared != needle_0) {
+        if (((unsigned char)haystack[j] | fold_0) != target_0) {
             continue;
         }
         if (++cells > SCORE_CELL_CAP) {
@@ -502,7 +510,7 @@ static __attribute__((noinline)) float score_with_dots(
     if (threshold > 0.0f && needle_length > 1) {
         float bound =
             row_max + BONUS_CONSECUTIVE * base * (float)(needle_length - 1);
-        if (bound * (1.0f + 1.0e-4f) < threshold) {
+        if (bound * (1.0f + SCORE_UPPER_BOUND_SLACK) < threshold) {
             return row_max;
         }
     }
@@ -518,6 +526,8 @@ static __attribute__((noinline)) float score_with_dots(
         cur_count = 0;
 
         char needle_i = needle[i];
+        unsigned char target_i = (unsigned char)needle_i;
+        unsigned char fold_i = ascii_fold_mask(ignore_case, target_i);
         size_t segment_start = 0;
         size_t pk = 0;
         // A query dot may keep searching across hidden components and match a
@@ -529,6 +539,9 @@ static __attribute__((noinline)) float score_with_dots(
         size_t first_j = (size_t)prev_list[0] + 1;
         size_t row_limit = rightmost_match[i];
         for (size_t j = first_j; j <= row_limit; j++) {
+            if (((unsigned char)haystack[j] | fold_i) != target_i) {
+                continue;
+            }
             // A forbidden dot at `j` can be matched. It constrains transitions
             // only after the scan advances beyond it.
             while (forbidden_index < forbidden_count &&
@@ -542,11 +555,6 @@ static __attribute__((noinline)) float score_with_dots(
                 prefix_max = 0.0f;
             }
 
-            char d = haystack[j];
-            char compared = ignore_case ? downcase(d) : d;
-            if (compared != needle_i) {
-                continue;
-            }
             if (++cells > SCORE_CELL_CAP) {
                 goto capped;
             }
@@ -605,7 +613,7 @@ static __attribute__((noinline)) float score_with_dots(
         if (threshold > 0.0f && i < needle_length - 1) {
             float remaining = (float)(needle_length - 1 - i);
             float bound = row_max + BONUS_CONSECUTIVE * base * remaining;
-            if (bound * (1.0f + 1.0e-4f) < threshold) {
+            if (bound * (1.0f + SCORE_UPPER_BOUND_SLACK) < threshold) {
                 return row_max;
             }
         }
@@ -666,12 +674,11 @@ static __attribute__((noinline)) float score_dp(
     size_t work_remaining = SCORE_CELL_CAP;
 
     // Row 0: place needle[0] at each matching position.
-    char needle_0 = needle_p[0];
+    unsigned char target_0 = (unsigned char)needle_p[0];
+    unsigned char fold_0 = ascii_fold_mask(ignore_case, target_0);
     size_t row0_limit = rightmost_match_p[0];
     for (size_t j = 0; j <= row0_limit; j++) {
-        char d = haystack_p[j];
-        char d_cmp = ignore_case ? downcase(d) : d;
-        if (d_cmp != needle_0) {
+        if (((unsigned char)haystack_p[j] | fold_0) != target_0) {
             continue;
         }
         if (work_remaining-- == 0) {
@@ -690,7 +697,7 @@ static __attribute__((noinline)) float score_dp(
     if (threshold > 0.0f && needle_length > 1) {
         float bound =
             row_max + BONUS_CONSECUTIVE * base * (float)(needle_length - 1);
-        if (bound * (1.0f + 1.0e-4f) < threshold) {
+        if (bound * (1.0f + SCORE_UPPER_BOUND_SLACK) < threshold) {
             return row_max;
         }
     }
@@ -707,7 +714,8 @@ static __attribute__((noinline)) float score_dp(
         cur_list = tl;
         cur_count = 0;
 
-        char needle_i = needle_p[i];
+        unsigned char target_i = (unsigned char)needle_p[i];
+        unsigned char fold_i = ascii_fold_mask(ignore_case, target_i);
 
         // `prefix_max` tracks the best previous-row score among positions
         // `p <= j - 2` (ie. eligible non-consecutive predecessors), advanced
@@ -726,9 +734,7 @@ static __attribute__((noinline)) float score_dp(
         size_t first_j = (size_t)prev_list[0] + 1;
         size_t row_limit = rightmost_match_p[i];
         for (size_t j = first_j; j <= row_limit; j++) {
-            char d = haystack_p[j];
-            char d_cmp = ignore_case ? downcase(d) : d;
-            if (d_cmp != needle_i) {
+            if (((unsigned char)haystack_p[j] | fold_i) != target_i) {
                 continue;
             }
             if (work_remaining-- == 0) {
@@ -805,7 +811,7 @@ static __attribute__((noinline)) float score_dp(
         if (threshold > 0.0f && i < needle_length - 1) {
             float remaining = (float)(needle_length - 1 - i);
             float bound = row_max + BONUS_CONSECUTIVE * base * remaining;
-            if (bound * (1.0f + 1.0e-4f) < threshold) {
+            if (bound * (1.0f + SCORE_UPPER_BOUND_SLACK) < threshold) {
                 return row_max;
             }
         }
@@ -838,24 +844,25 @@ static inline __attribute__((always_inline)) bool reverse_prescan_fast(
 ) {
     size_t needle_idx = needle_length - 1;
     size_t haystack_idx = haystack_len - 1;
-    while (haystack_idx >= needle_idx) {
-        char c = haystack_p[haystack_idx];
-        if (ignore_case) {
-            c = downcase(c);
-        }
-        if (c == needle_p[needle_idx]) {
-            rightmost_match_p[needle_idx] = (uint32_t)haystack_idx;
-            if (needle_idx == 0) {
-                return true;
+    for (;;) {
+        unsigned char target = (unsigned char)needle_p[needle_idx];
+        unsigned char fold_mask = ascii_fold_mask(ignore_case, target);
+        for (;;) {
+            if (((unsigned char)haystack_p[haystack_idx] | fold_mask) == target) {
+                rightmost_match_p[needle_idx] = (uint32_t)haystack_idx;
+                if (needle_idx == 0) {
+                    return true;
+                }
+                needle_idx--;
+                haystack_idx--;
+                break;
             }
-            needle_idx--;
+            if (haystack_idx <= needle_idx) {
+                return false;
+            }
+            haystack_idx--;
         }
-        if (haystack_idx == 0) {
-            break;
-        }
-        haystack_idx--;
     }
-    return false;
 }
 
 static __attribute__((noinline)) bool reverse_prescan_cold(
@@ -871,21 +878,22 @@ static __attribute__((noinline)) bool reverse_prescan_cold(
     size_t haystack_idx = haystack_len - 1;
     uint32_t mask = HAYSTACK_BITMASK_COMPUTED;
     bool found_needle = false;
+    unsigned char target = (unsigned char)needle_p[needle_idx];
+    unsigned char fold_mask = ascii_fold_mask(ignore_case, target);
     while (haystack_idx >= needle_idx) {
         char c = haystack_p[haystack_idx];
         char lower = downcase(c);
         mask |= commandt_haystack_char_bit((unsigned char)lower);
-        if (ignore_case) {
-            c = lower;
-        }
 
-        if (c == needle_p[needle_idx]) {
+        if (((unsigned char)c | fold_mask) == target) {
             rightmost_match_p[needle_idx] = (uint32_t)haystack_idx;
             if (needle_idx == 0) {
                 found_needle = true;
                 break;
             }
             needle_idx--;
+            target = (unsigned char)needle_p[needle_idx];
+            fold_mask = ascii_fold_mask(ignore_case, target);
         }
 
         if (haystack_idx == 0) {
@@ -913,6 +921,163 @@ static __attribute__((noinline)) void compute_haystack_bitmask(
     haystack->bitmask = mask;
 }
 
+static __attribute__((noinline)) ssize_t compute_haystack_bitmask_and_first_dot(
+    haystack_t *haystack, const str_t *candidate
+) {
+    const char *haystack_p = candidate->contents;
+    size_t haystack_len = candidate->length;
+    uint32_t mask = HAYSTACK_BITMASK_COMPUTED;
+    ssize_t first_dot = NO_FORBIDDEN_DOT;
+    for (size_t i = 0; i < haystack_len; i++) {
+        char c = haystack_p[i];
+        char lower = downcase(c);
+        mask |= commandt_haystack_char_bit((unsigned char)lower);
+        if (first_dot < 0 && c == '.' && (i == 0 || haystack_p[i - 1] == '/')) {
+            first_dot = (ssize_t)i;
+        }
+    }
+    haystack->bitmask = mask;
+    haystack->first_dot =
+        first_dot <= INT32_MAX ? (int32_t)first_dot : UNSET_FIRST_DOT;
+    return first_dot;
+}
+
+// Single-character fast path for warmed candidates over `[0, scan_end)`.
+// Avoids reverse pre-scan and DP scratch completely: returns `base` immediately
+// on a match at `j <= 1`, `base * BONUS_SLASH` on the first slash-boundary
+// match at `j >= 2`, and uses `threshold` to stop after `j <= 1` when no later
+// position can enter the results heap.
+static __attribute__((noinline)) float score_single_char_range(
+    const char *haystack_p,
+    size_t haystack_len,
+    size_t scan_end,
+    char needle_0,
+    bool ignore_case,
+    float threshold
+) {
+    if (scan_end == 0) {
+        return 0.0f;
+    }
+
+    unsigned char target = (unsigned char)needle_0;
+    unsigned char fold_mask = ascii_fold_mask(ignore_case, target);
+
+    if (((unsigned char)haystack_p[0] | fold_mask) == target) {
+        return (1.0f / haystack_len + 1.0f) * 0.5f;
+    }
+    if (scan_end >= 2 && ((unsigned char)haystack_p[1] | fold_mask) == target) {
+        return (1.0f / haystack_len + 1.0f) * 0.5f;
+    }
+
+    if (scan_end <= 2) {
+        return 0.0f;
+    }
+
+    if (threshold > 0.0f) {
+        float max_remaining = (1.0f / haystack_len + 1.0f) * 0.5f * BONUS_SLASH;
+        if (max_remaining * (1.0f + SCORE_UPPER_BOUND_SLACK) < threshold) {
+            return max_remaining;
+        }
+    }
+
+    float best_factor = 0.0f;
+    if (fold_mask != 0) {
+        for (size_t j = 2; j < scan_end; j++) {
+            if (((unsigned char)haystack_p[j] | 0x20u) == target) {
+                float bf = boundary_factor(haystack_p, j);
+                if (bf >= 0.0f) {
+                    if (bf > best_factor) {
+                        best_factor = bf;
+                        if (bf == BONUS_SLASH) {
+                            return (1.0f / haystack_len + 1.0f) * 0.5f *
+                                BONUS_SLASH;
+                        }
+                    }
+                } else if (best_factor == 0.0f) {
+                    best_factor = inv_gap_factor(j);
+                }
+            }
+        }
+    } else {
+        const char *p = haystack_p + 2;
+        const char *end = haystack_p + scan_end;
+        while (p < end) {
+            const char *hit = memchr(p, target, (size_t)(end - p));
+            if (!hit) {
+                break;
+            }
+            size_t j = (size_t)(hit - haystack_p);
+            float bf = boundary_factor(haystack_p, j);
+            if (bf >= 0.0f) {
+                if (bf > best_factor) {
+                    best_factor = bf;
+                    if (bf == BONUS_SLASH) {
+                        return (1.0f / haystack_len + 1.0f) * 0.5f * BONUS_SLASH;
+                    }
+                }
+            } else if (best_factor == 0.0f) {
+                best_factor = inv_gap_factor(j);
+            }
+            p = hit + 1;
+        }
+    }
+
+    return best_factor > 0.0f ? (1.0f / haystack_len + 1.0f) * 0.5f * best_factor
+                              : 0.0f;
+}
+
+// Single-pass cold path for `needle_length == 1`: computes `bitmask`,
+// `first_dot`, and the exact single-character score together without touching
+// DP buffers.
+static __attribute__((noinline)) float score_single_char_cold(
+    haystack_t *haystack, const str_t *candidate, const matcher_t *matcher, bool ignore_case
+) {
+    const char *haystack_p = candidate->contents;
+    size_t haystack_len = candidate->length;
+    char needle_0 = matcher->needle[0];
+    bool always_show = matcher->always_show_dot_files;
+    bool never_show = !always_show && matcher->never_show_dot_files;
+    unsigned char target = (unsigned char)needle_0;
+    unsigned char fold_mask = ascii_fold_mask(ignore_case, target);
+
+    uint32_t mask = HAYSTACK_BITMASK_COMPUTED;
+    ssize_t first_dot = NO_FORBIDDEN_DOT;
+    float best_factor = 0.0f;
+    bool can_match = true;
+
+    for (size_t j = 0; j < haystack_len; j++) {
+        char c = haystack_p[j];
+        char lower = downcase(c);
+        mask |= commandt_haystack_char_bit((unsigned char)lower);
+
+        if (first_dot < 0 && c == '.' && (j == 0 || haystack_p[j - 1] == '/')) {
+            first_dot = (ssize_t)j;
+            if (!always_show && needle_0 != '.') {
+                can_match = false;
+            }
+        }
+
+        if (can_match && ((unsigned char)c | fold_mask) == target) {
+            float factor = factor_for(haystack_p, j, 0);
+            if (factor > best_factor) {
+                best_factor = factor;
+            }
+        }
+    }
+
+    haystack->bitmask = mask;
+    haystack->first_dot =
+        first_dot <= INT32_MAX ? (int32_t)first_dot : UNSET_FIRST_DOT;
+
+    if (never_show && first_dot >= 0) {
+        return 0.0f;
+    }
+    if (best_factor == 0.0f) {
+        return 0.0f;
+    }
+    return (1.0f / haystack_len + 1.0f) * 0.5f * best_factor;
+}
+
 static __attribute__((noinline)) float score_oversized(
     haystack_t *haystack, const str_t *candidate, matcher_t *matcher, bool ignore_case
 ) {
@@ -922,19 +1087,14 @@ static __attribute__((noinline)) float score_oversized(
     size_t needle_length = matcher->needle_length;
 
     if (!commandt_haystack_bitmask_computed(haystack->bitmask)) {
-        uint32_t mask = HAYSTACK_BITMASK_COMPUTED;
-        for (size_t i = 0; i < haystack_len; i++) {
-            char c = haystack_p[i];
-            char lower = c >= 'A' && c <= 'Z' ? (char)(c | 0x20) : c;
-            mask |= commandt_haystack_char_bit((unsigned char)lower);
-        }
-        haystack->bitmask = mask;
+        compute_haystack_bitmask(haystack, haystack_p, haystack_len);
     }
 
     ssize_t first_dot = matcher->always_show_dot_files
         ? NO_FORBIDDEN_DOT
         : forbidden_dot_index(haystack, candidate);
-    if (matcher->never_show_dot_files && first_dot >= 0) {
+    if ((matcher->never_show_dot_files && first_dot >= 0) ||
+        (!matcher->always_show_dot_files && needle_p[0] != '.' && first_dot == 0)) {
         return 0.0f;
     }
 
@@ -949,13 +1109,10 @@ static __attribute__((noinline)) float score_oversized(
     size_t last = 0;
     float total = 0.0f;
     for (size_t i = 0; i < needle_length; i++) {
-        char nc = needle_p[i];
-        while (pos < haystack_len) {
-            char c = haystack_p[pos];
-            char lower = c >= 'A' && c <= 'Z' ? (char)(c | 0x20) : c;
-            if ((ignore_case ? lower : c) == nc) {
-                break;
-            }
+        unsigned char target = (unsigned char)needle_p[i];
+        unsigned char fold_mask = ascii_fold_mask(ignore_case, target);
+        while (pos < haystack_len &&
+               ((unsigned char)haystack_p[pos] | fold_mask) != target) {
             pos++;
         }
         if (pos == haystack_len) {
@@ -1151,10 +1308,6 @@ static __attribute__((noinline)) float score_without_scratch(
     return result;
 }
 
-// Slack factor applied to `commandt_score_upper_bound()` to avoid false pruning
-// from floating-point rounding in the scorer (including under `-ffast-math`).
-#define SCORE_UPPER_BOUND_SLACK 1.0e-4f
-
 static inline bool upper_bound_prunable(
     size_t needle_length, size_t candidate_length, float threshold
 ) {
@@ -1272,22 +1425,7 @@ static __attribute__((noinline)) float score_empty_cold(
 ) {
     ssize_t first_dot = haystack->first_dot;
     if (!commandt_haystack_bitmask_computed(haystack->bitmask)) {
-        const char *haystack_p = candidate->contents;
-        size_t haystack_len = candidate->length;
-        uint32_t mask = HAYSTACK_BITMASK_COMPUTED;
-        first_dot = NO_FORBIDDEN_DOT;
-        for (size_t i = 0; i < haystack_len; i++) {
-            char c = haystack_p[i];
-            char lower = c >= 'A' && c <= 'Z' ? (char)(c | 0x20) : c;
-            mask |= commandt_haystack_char_bit((unsigned char)lower);
-            if (first_dot < 0 && c == '.' &&
-                (i == 0 || haystack_p[i - 1] == '/')) {
-                first_dot = (ssize_t)i;
-            }
-        }
-        haystack->bitmask = mask;
-        haystack->first_dot =
-            first_dot <= INT32_MAX ? (int32_t)first_dot : UNSET_FIRST_DOT;
+        first_dot = compute_haystack_bitmask_and_first_dot(haystack, candidate);
     }
     if (matcher->never_show_dot_files || !matcher->always_show_dot_files) {
         if (first_dot == UNSET_FIRST_DOT) {
@@ -1384,8 +1522,55 @@ static __attribute__((noinline)) float score_candidate_cold(
         return 0.0f;
     }
 
+    if (needle_length == 1) {
+        if (compute_bitmasks) {
+            return score_single_char_cold(
+                haystack, candidate, matcher, ignore_case
+            );
+        }
+        bool always_show = matcher->always_show_dot_files;
+        bool never_show = !always_show && matcher->never_show_dot_files;
+        ssize_t first_dot = always_show
+            ? NO_FORBIDDEN_DOT
+            : forbidden_dot_index(haystack, candidate);
+        if (never_show && first_dot >= 0) {
+            return 0.0f;
+        }
+        size_t scan_end = (!always_show && needle_p[0] != '.' && first_dot >= 0)
+            ? (size_t)first_dot
+            : haystack_len;
+        return score_single_char_range(
+            haystack_p, haystack_len, scan_end, needle_p[0], ignore_case, threshold
+        );
+    }
+
     if (haystack_len > (size_t)UINT32_MAX) {
         return score_oversized(haystack, candidate, matcher, ignore_case);
+    }
+
+    // Early dot-file rejection before reverse pre-scan (preserving the
+    // bitmask invariant when `compute_bitmasks` is true).
+    bool always_show = matcher->always_show_dot_files;
+    bool never_show = !always_show && matcher->never_show_dot_files;
+    if (!always_show) {
+        if (never_show) {
+            ssize_t first_dot = compute_bitmasks
+                ? compute_haystack_bitmask_and_first_dot(haystack, candidate)
+                : forbidden_dot_index(haystack, candidate);
+            compute_bitmasks = false;
+            if (first_dot >= 0) {
+                return 0.0f;
+            }
+        } else if (needle_p[0] != '.') {
+            if (haystack->first_dot == 0 ||
+                (haystack->first_dot == UNSET_FIRST_DOT && haystack_p[0] == '.')) {
+                haystack->first_dot = 0;
+                if (compute_bitmasks) {
+                    compute_haystack_bitmask(haystack, haystack_p, haystack_len);
+                }
+                return 0.0f;
+            }
+        }
     }
 
     if (!scratch) {
@@ -1463,10 +1648,59 @@ float commandt_score_with_scratch(
         return 0.0f;
     }
 
+    const char *needle_p = matcher->needle;
+    bool always_show = matcher->always_show_dot_files;
+    bool never_show = !always_show && matcher->never_show_dot_files;
+    int32_t first_dot = always_show ? NO_FORBIDDEN_DOT : haystack->first_dot;
+
+    // Early dot-file rejection using L1-hot `haystack->first_dot` before
+    // touching `candidate`:
+    // - `never_show_dot_files`: any forbidden dot anywhere excludes it.
+    // - default policy: a leading forbidden dot (`first_dot == 0`) cannot be
+    //   crossed unless the query starts with '.'.
+    if (!always_show) {
+        if (never_show) {
+            if (first_dot >= 0) {
+                return 0.0f;
+            }
+        } else if (needle_p[0] != '.' && first_dot == 0) {
+            return 0.0f;
+        }
+    }
+
     const char *haystack_p = candidate->contents;
     size_t haystack_len = candidate->length;
     if (haystack_len < needle_length) {
         return 0.0f;
+    }
+
+    if (!always_show && first_dot == UNSET_FIRST_DOT) {
+        if (never_show) {
+            if (forbidden_dot_index(haystack, candidate) >= 0) {
+                return 0.0f;
+            }
+            first_dot = NO_FORBIDDEN_DOT;
+        } else if (needle_p[0] != '.' && haystack_p[0] == '.') {
+            haystack->first_dot = 0;
+            return 0.0f;
+        }
+    }
+
+    // Dedicated single-character fast path: no reverse pre-scan and no DP
+    // scratch needed.
+    if (needle_length == 1) {
+        size_t scan_end = haystack_len;
+        if (!always_show && !never_show && needle_p[0] != '.') {
+            ssize_t dot = first_dot == UNSET_FIRST_DOT
+                ? forbidden_dot_index(haystack, candidate)
+                : first_dot;
+            if (dot >= 0) {
+                scan_end = (size_t)dot;
+            }
+        }
+        return score_single_char_range(
+            haystack_p, haystack_len, scan_end, needle_p[0], ignore_case, threshold
+        );
     }
 
     if (!scratch || haystack_len > (size_t)UINT32_MAX ||
@@ -1476,7 +1710,6 @@ float commandt_score_with_scratch(
         );
     }
 
-    const char *needle_p = matcher->needle;
     uint32_t *rightmost_match_p = scratch->rightmost;
     if (!reverse_prescan_fast(
             haystack_p, haystack_len, needle_p, needle_length, ignore_case, rightmost_match_p
@@ -1503,11 +1736,8 @@ float commandt_score_with_scratch(
     // matchable range) O(1). When a forbidden dot does fall in `[0, limit)`,
     // route to the separate dot-aware DP, keeping the common scorer free of
     // hidden-dot checks and avoiding allocating/touching `forbidden` otherwise.
-    int32_t first_dot =
-        matcher->always_show_dot_files ? NO_FORBIDDEN_DOT : haystack->first_dot;
     if (first_dot == UNSET_FIRST_DOT || limit > scratch->dp_capacity ||
-        (first_dot >= 0 &&
-         (matcher->never_show_dot_files || (size_t)first_dot < limit))) {
+        (first_dot >= 0 && (size_t)first_dot < limit)) {
         return score_dp_cold(
             haystack, candidate, matcher, ignore_case, threshold, scratch
         );

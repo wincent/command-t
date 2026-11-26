@@ -12,6 +12,13 @@ ffi.cdef([[
     bool always_show_dot_files,
     bool never_show_dot_files
   );
+  float commandt_test_score_warmed(
+    const char *candidate,
+    const char *query,
+    bool ignore_case,
+    bool always_show_dot_files,
+    bool never_show_dot_files
+  );
   unsigned commandt_test_allocation_count(void);
   float commandt_score_upper_bound(size_t needle_length, size_t candidate_length);
   size_t commandt_score_max_viable_length(size_t needle_length, float threshold);
@@ -32,6 +39,20 @@ local function score(library, candidate, query, options)
     query = query:gsub('[A-Z]', string.lower)
   end
   return library.commandt_test_score(
+    candidate,
+    query,
+    options.ignore_case or false,
+    options.always_show_dot_files or false,
+    options.never_show_dot_files or false
+  )
+end
+
+local function score_warmed(library, candidate, query, options)
+  options = options or {}
+  if options.ignore_case then
+    query = query:gsub('[A-Z]', string.lower)
+  end
+  return library.commandt_test_score_warmed(
     candidate,
     query,
     options.ignore_case or false,
@@ -91,12 +112,107 @@ describe('score.c against an exhaustive alignment oracle', function()
   end)
 
   it('uses heap scratch for a short candidate when the stack limit is forced to two', function()
-    local expected = reference_score('x/a', 'a')
+    local expected = reference_score('x/ab', 'ab')
 
-    expect(score(default_library, 'x/a', 'a')).to_be_close_to(expected)
+    expect(score(default_library, 'x/ab', 'ab')).to_be_close_to(expected)
     expect(default_library.commandt_test_allocation_count()).to_be(0)
-    expect(score(heap_library, 'x/a', 'a')).to_be_close_to(expected)
+    expect(score(heap_library, 'x/ab', 'ab')).to_be_close_to(expected)
     expect(heap_library.commandt_test_allocation_count()).to_be(1)
+  end)
+
+  it('scores single-character queries without allocating DP scratch, cold or warmed', function()
+    local long_candidate = string.rep('x', 3000) .. '/a'
+    local cases = {
+      { 'x/a', 'a' },
+      { 'axxx', 'a' },
+      { 'xaxx', 'a' },
+      { 'xxax_a/a', 'a' },
+      { 'xxa.a-a', 'a' },
+      { 'xxa/a/.a', 'a' },
+      { 'xxaxxxa', 'a' },
+      { 'x/x/x', 'o' }, -- '/' shares a bitmask bucket with 'o' (false positive).
+      { long_candidate, 'a' },
+    }
+    for _, case in ipairs(cases) do
+      local candidate, query = case[1], case[2]
+      local expected = reference_score(candidate, query, { ignore_case = true })
+      expect(score(default_library, candidate, query, { ignore_case = true })).to_be_close_to(expected)
+      expect(default_library.commandt_test_allocation_count()).to_be(0)
+      expect(score(heap_library, candidate, query, { ignore_case = true })).to_be_close_to(expected)
+      expect(heap_library.commandt_test_allocation_count()).to_be(0)
+      expect(score_warmed(default_library, candidate, query, { ignore_case = true })).to_be_close_to(expected)
+      expect(default_library.commandt_test_allocation_count()).to_be(0)
+    end
+  end)
+
+  it('handles single-character dot queries under all three dot policies, cold and warmed', function()
+    local candidates = { '.a', 'a/.b', 'a.b', 'a.b/.c', 'xx.a/.b', 'plain', 'x.', '.' }
+    local policies = {
+      {},
+      { always_show_dot_files = true },
+      { never_show_dot_files = true },
+    }
+    for _, options in ipairs(policies) do
+      for _, candidate in ipairs(candidates) do
+        local expected = reference_score(candidate, '.', options)
+        expect(score(default_library, candidate, '.', options)).to_be_close_to(expected)
+        expect(default_library.commandt_test_allocation_count()).to_be(0)
+        expect(score_warmed(default_library, candidate, '.', options)).to_be_close_to(expected)
+        expect(default_library.commandt_test_allocation_count()).to_be(0)
+      end
+    end
+  end)
+
+  it('rejects leading dotfiles and never_show dotfiles early without allocating scratch', function()
+    local long_needle = string.rep('a', 130)
+    local leading_dot = '.' .. string.rep('a', 2100)
+    expect(score(default_library, leading_dot, long_needle)).to_be(0)
+    expect(default_library.commandt_test_allocation_count()).to_be(0)
+    expect(score_warmed(default_library, leading_dot, long_needle)).to_be(0)
+    expect(default_library.commandt_test_allocation_count()).to_be(0)
+
+    local nested_dot = string.rep('a', 2100) .. '/.hidden'
+    local never_opts = { never_show_dot_files = true }
+    expect(score(default_library, nested_dot, long_needle, never_opts)).to_be(0)
+    expect(default_library.commandt_test_allocation_count()).to_be(0)
+    expect(score_warmed(default_library, nested_dot, long_needle, never_opts)).to_be(0)
+    expect(default_library.commandt_test_allocation_count()).to_be(0)
+  end)
+
+  it('does not false-match non-letter ASCII or high-bit bytes under case-insensitive folding', function()
+    local pairs = {
+      { '@', '`' },
+      { '[', '{' },
+      { '\\', '|' },
+      { ']', '}' },
+      { '^', '~' },
+      { '_', '\127' },
+      { '\193', '\225' },
+    }
+    local opts = { ignore_case = true }
+    for _, pair in ipairs(pairs) do
+      local a, b = pair[1], pair[2]
+      -- Single-character queries.
+      expect(score(default_library, 'xx' .. a, b, opts)).to_be(0)
+      expect(score_warmed(default_library, 'xx' .. a, b, opts)).to_be(0)
+      expect(score(default_library, 'xx' .. b, a, opts)).to_be(0)
+      expect(score_warmed(default_library, 'xx' .. b, a, opts)).to_be(0)
+      expect(score(default_library, 'xx' .. b, b, opts)).to_be_close_to(reference_score('xx' .. b, b, opts))
+      expect(score_warmed(default_library, 'xx' .. b, b, opts)).to_be_close_to(reference_score('xx' .. b, b, opts))
+
+      -- Multi-character queries (ordinary DP, hidden-dot DP, and capped fallback).
+      expect(score(default_library, 'x' .. a .. 'y', b .. 'y', opts)).to_be(0)
+      expect(score_warmed(default_library, 'x' .. a .. 'y', b .. 'y', opts)).to_be(0)
+      expect(score(default_library, '.x' .. a .. 'y', '.' .. b .. 'y', opts)).to_be(0)
+      expect(score_warmed(default_library, '.x' .. a .. 'y', '.' .. b .. 'y', opts)).to_be(0)
+      expect(score(capped_library, 'x' .. a .. 'y', b .. 'y', opts)).to_be(0)
+      expect(score(capped_library, '.x' .. a .. 'y', '.' .. b .. 'y', opts)).to_be(0)
+
+      local exact = reference_score('x' .. b .. 'y', b .. 'y', opts)
+      expect(exact > 0).to_be(true)
+      expect(score(default_library, 'x' .. b .. 'y', b .. 'y', opts)).to_be_close_to(exact)
+      expect(score_warmed(default_library, 'x' .. b .. 'y', b .. 'y', opts)).to_be_close_to(exact)
+    end
   end)
 
   it('is exact at the normal 2,048-position stack scratch limit', function()
@@ -540,36 +656,84 @@ local function all_strings(alphabet, maximum_length)
 end
 
 describe('exhaustive short-input score comparisons', function()
-  it('checks all candidates up to five bytes and queries up to three bytes over "ab/."', function()
+  it('checks all candidates up to five bytes and queries up to three bytes over "ab/." across dot policies', function()
     local candidates = all_strings('ab/.', 5)
     local queries = all_strings('ab/.', 3)
-    for _, candidate in ipairs(candidates) do
-      for _, query in ipairs(queries) do
-        local expected = reference_score(candidate, query)
-        local exact = score(default_library, candidate, query)
-        local heap = score(heap_library, candidate, query)
-        local capped = score(capped_library, candidate, query)
-        local capped_heap = score(capped_heap_library, candidate, query)
-        local late_cap_heap = score(late_cap_heap_library, candidate, query)
-        local exact_agrees = math.abs(exact - expected) <= 1e-5
-        local heap_agrees = math.abs(heap - expected) <= 1e-5
-        local capped_agrees = (capped > 0) == (expected > 0) and capped <= expected + 1e-5
-        local capped_heap_agrees = (capped_heap > 0) == (expected > 0) and capped_heap <= expected + 1e-5
-        local late_cap_agrees = (late_cap_heap > 0) == (expected > 0) and late_cap_heap <= expected + 1e-5
-        if not (exact_agrees and heap_agrees and capped_agrees and capped_heap_agrees and late_cap_agrees) then
-          error(
-            string.format(
-              'candidate=%q, query=%q\nreference=%g, exact=%g, heap=%g, capped=%g, capped_heap=%g, late_cap_heap=%g',
-              candidate,
-              query,
-              expected,
-              exact,
-              heap,
-              capped,
-              capped_heap,
-              late_cap_heap
+    local policies = {
+      { name = 'default', opts = {} },
+      { name = 'always_show', opts = { always_show_dot_files = true } },
+      { name = 'never_show', opts = { never_show_dot_files = true } },
+    }
+    for _, policy in ipairs(policies) do
+      for _, candidate in ipairs(candidates) do
+        for _, query in ipairs(queries) do
+          local expected = reference_score(candidate, query, policy.opts)
+          local exact = score(default_library, candidate, query, policy.opts)
+          local warmed = score_warmed(default_library, candidate, query, policy.opts)
+          local heap = score(heap_library, candidate, query, policy.opts)
+          local capped = score(capped_library, candidate, query, policy.opts)
+          local capped_heap = score(capped_heap_library, candidate, query, policy.opts)
+          local late_cap_heap = score(late_cap_heap_library, candidate, query, policy.opts)
+          local exact_agrees = math.abs(exact - expected) <= 1e-5
+          local warmed_agrees = math.abs(warmed - expected) <= 1e-5
+          local heap_agrees = math.abs(heap - expected) <= 1e-5
+          local capped_agrees = (capped > 0) == (expected > 0) and capped <= expected + 1e-5
+          local capped_heap_agrees = (capped_heap > 0) == (expected > 0) and capped_heap <= expected + 1e-5
+          local late_cap_agrees = (late_cap_heap > 0) == (expected > 0) and late_cap_heap <= expected + 1e-5
+          if
+            not (
+              exact_agrees
+              and warmed_agrees
+              and heap_agrees
+              and capped_agrees
+              and capped_heap_agrees
+              and late_cap_agrees
             )
-          )
+          then
+            error(
+              string.format(
+                'policy=%s, candidate=%q, query=%q\nreference=%g, exact=%g, warmed=%g, heap=%g, capped=%g, capped_heap=%g, late_cap_heap=%g',
+                policy.name,
+                candidate,
+                query,
+                expected,
+                exact,
+                warmed,
+                heap,
+                capped,
+                capped_heap,
+                late_cap_heap
+              )
+            )
+          end
+        end
+      end
+    end
+  end)
+
+  it('checks case-insensitive and case-sensitive matching over "aA/."', function()
+    local candidates = all_strings('aA/.', 4)
+    local queries = all_strings('aA/.', 3)
+    for _, ignore_case in ipairs({ false, true }) do
+      local opts = { ignore_case = ignore_case }
+      for _, candidate in ipairs(candidates) do
+        for _, query in ipairs(queries) do
+          local expected = reference_score(candidate, query, opts)
+          local exact = score(default_library, candidate, query, opts)
+          local warmed = score_warmed(default_library, candidate, query, opts)
+          if math.abs(exact - expected) > 1e-5 or math.abs(warmed - expected) > 1e-5 then
+            error(
+              string.format(
+                'ignore_case=%s, candidate=%q, query=%q\nreference=%g, exact=%g, warmed=%g',
+                tostring(ignore_case),
+                candidate,
+                query,
+                expected,
+                exact,
+                warmed
+              )
+            )
+          end
         end
       end
     end
