@@ -7,9 +7,9 @@
 
 #include <assert.h> /* for assert */
 #include <pthread.h> /* for pthread_create, pthread_join etc */
-#include <stdatomic.h> /* for atomic_bool, atomic_load_explicit(), atomic_store_explicit() */
+#include <stdatomic.h> /* for atomic_bool, atomic_compare_exchange_weak_explicit(), atomic_init(), atomic_load_explicit(), atomic_store_explicit() */
 #include <stdbool.h> /* for bool */
-#include <stddef.h> /* for size_t */
+#include <stddef.h> /* for offsetof(), size_t */
 #include <stdint.h> /* for SIZE_MAX, UINT32_C, UINT32_MAX, uint32_t, uint64_t */
 #include <stdlib.h> /* for posix_memalign(), qsort(), NULL */
 #include <string.h> /* for memchr(), memcpy(), strcpy(), strlen() */
@@ -45,6 +45,14 @@
 _Static_assert(
     sizeof(unsigned) <= sizeof(uint32_t), "candidate indices must fit in uint32_t"
 );
+_Static_assert(
+    sizeof(float) == sizeof(uint32_t),
+    "global_threshold_bits stores IEEE-754 float bits in uint32_t"
+);
+
+// Each worker processes a chunk of 64 consecutive candidates at a time to
+// maximize CPU cache locality and amortize global threshold refreshes.
+#define CHUNK_SIZE 64
 
 // Cache line size used to pad the per-worker pool slots so that one worker
 // writing its results never invalidates a neighbouring worker's (or the main
@@ -59,9 +67,11 @@ typedef struct {
     matcher_t *matcher;
     score_scratch_t *scratch;
     active_list_t *active;
+    _Atomic uint32_t *global_threshold_bits;
 
     // May need to temporarily override matcher as a result of smart_case.
     bool ignore_case;
+    bool sort_by_score;
 
     // Snapshot of the scanner's candidate count for this run (an async scanner's
     // count may keep growing, but a single run works against a fixed snapshot).
@@ -156,8 +166,24 @@ typedef struct {
 struct matcher_pool {
     unsigned worker_count;
     atomic_bool shutdown;
+    // Shared lower bound on the global `limit`-th score (IEEE-754 bit pattern
+    // of a non-negative `float`), monotonically raised by workers whose local
+    // heap is full. Padded onto its own cache line away from the pool header
+    // and the per-worker slots.
+    _Alignas(CACHELINE) _Atomic uint32_t global_threshold_bits;
     pool_worker_t workers[];
 };
+
+_Static_assert(
+    offsetof(matcher_pool_t, global_threshold_bits) >= CACHELINE,
+    "global_threshold_bits must not share a cache line with pool metadata"
+);
+_Static_assert(
+    offsetof(matcher_pool_t, workers) -
+            offsetof(matcher_pool_t, global_threshold_bits) >=
+        CACHELINE,
+    "global_threshold_bits must not share a cache line with worker slots"
+);
 
 // Forward declarations.
 static void active_list_grow(active_list_t *list, unsigned needed);
@@ -222,6 +248,7 @@ static matcher_pool_t *pool_create(unsigned worker_count) {
 
     pool->worker_count = worker_count;
     atomic_store_explicit(&pool->shutdown, false, memory_order_relaxed);
+    atomic_init(&pool->global_threshold_bits, 0);
 
     for (unsigned i = 0; i < worker_count; i++) {
         pool_worker_t *worker = &pool->workers[i];
@@ -462,6 +489,12 @@ result_t *commandt_matcher_run(matcher_t *matcher, const char *needle) {
         }
     }
 
+    // The empty query and the lone "." query are ordered alphabetically;
+    // otherwise we sort by score.
+    bool sort_by_score =
+        !(needle_length == 0 ||
+          (needle_length == 1 && matcher->needle[0] == '.'));
+
     // Clear background worker active counts before a single-threaded full scan
     // so no stale indices from an earlier pooled run can survive into a later
     // narrowing run.
@@ -470,6 +503,14 @@ result_t *commandt_matcher_run(matcher_t *matcher, const char *needle) {
         for (unsigned i = 0; i < pool->worker_count; i++) {
             pool->workers[i].active.count = 0;
         }
+    }
+
+    // Reset the shared threshold before waking workers on multi-threaded
+    // score-sorted queries. Disabled on single-threaded and alphabetical runs.
+    _Atomic uint32_t *global_threshold_bits = NULL;
+    if (worker_count > 1 && sort_by_score) {
+        global_threshold_bits = &pool->global_threshold_bits;
+        atomic_store_explicit(global_threshold_bits, 0, memory_order_relaxed);
     }
 
     // Get unsorted matches.
@@ -490,7 +531,9 @@ result_t *commandt_matcher_run(matcher_t *matcher, const char *needle) {
         worker->args.matcher = matcher;
         worker->args.scratch = &worker->scratch;
         worker->args.active = &worker->active;
+        worker->args.global_threshold_bits = global_threshold_bits;
         worker->args.ignore_case = ignore_case;
+        worker->args.sort_by_score = sort_by_score;
         worker->args.candidate_count = candidate_count;
         worker->args.active_covered = active_covered;
         worker->args.record_limit = record_limit;
@@ -509,7 +552,9 @@ result_t *commandt_matcher_run(matcher_t *matcher, const char *needle) {
             .matcher = matcher,
             .scratch = matcher->scratch,
             .active = &matcher->active,
+            .global_threshold_bits = global_threshold_bits,
             .ignore_case = ignore_case,
+            .sort_by_score = sort_by_score,
             .candidate_count = candidate_count,
             .active_covered = active_covered,
             .record_limit = record_limit,
@@ -574,7 +619,7 @@ result_t *commandt_matcher_run(matcher_t *matcher, const char *needle) {
     }
 
     unsigned count = matches_count;
-    if (needle_length == 0 || (needle_length == 1 && matcher->needle[0] == '.')) {
+    if (!sort_by_score) {
         // Alphabetic order if search string is only "" or "."
         qsort(matches, count, sizeof(haystack_t *), cmp_alpha_p);
     } else {
@@ -638,11 +683,60 @@ static int cmp_score_p(const void *a, const void *b) {
     return commandt_cmp_score(a_haystack, b_haystack);
 }
 
+static inline uint32_t float_to_bits(float value) {
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+static inline float bits_to_float(uint32_t bits) {
+    float value;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+static __attribute__((noinline)) float publish_global_threshold(
+    _Atomic uint32_t *global_threshold_bits, float value
+) {
+    assert(value >= 0.0f);
+    uint32_t desired = float_to_bits(value);
+    uint32_t current =
+        atomic_load_explicit(global_threshold_bits, memory_order_relaxed);
+    while (bits_to_float(current) < value) {
+        if (atomic_compare_exchange_weak_explicit(
+                global_threshold_bits, &current, desired, memory_order_relaxed, memory_order_relaxed
+            )) {
+            return value;
+        }
+    }
+    return bits_to_float(current);
+}
+
+static inline void refresh_global_threshold(
+    _Atomic uint32_t *global_threshold_bits,
+    size_t needle_length,
+    float *threshold_p,
+    size_t *max_viable_length_p
+) {
+    if (!global_threshold_bits) {
+        return;
+    }
+    float global_threshold = bits_to_float(
+        atomic_load_explicit(global_threshold_bits, memory_order_relaxed)
+    );
+    if (__builtin_expect(global_threshold > *threshold_p, 0)) {
+        *threshold_p = global_threshold;
+        *max_viable_length_p =
+            commandt_score_max_viable_length(needle_length, global_threshold);
+    }
+}
+
 /**
  * Evaluates a single candidate against the current query, updating `heap`,
- * `threshold_p`, and `max_viable_length_p`. Returns `true` if the candidate
- * remains viable for future query extensions (`haystack->score != 0.0f`), or
- * `false` if it is a proven non-match (`haystack->score == 0.0f`).
+ * `threshold_p`, `max_viable_length_p`, and (when the local heap is full and
+ * its root raises the bound) `global_threshold_bits`. Returns `true` if the
+ * candidate remains viable for future query extensions (`haystack->score !=
+ * 0.0f`), or `false` if it is a proven non-match (`haystack->score == 0.0f`).
  */
 static inline __attribute__((always_inline)) bool evaluate_candidate(
     haystack_t *haystack,
@@ -656,7 +750,8 @@ static inline __attribute__((always_inline)) bool evaluate_candidate(
     size_t needle_length,
     unsigned limit,
     float *threshold_p,
-    size_t *max_viable_length_p
+    size_t *max_viable_length_p,
+    _Atomic uint32_t *global_threshold_bits
 ) {
     // Run the bitmask prefilter before length pruning: `bitmask` sits in L1
     // alongside `score`, so candidates missing a required letter avoid touching
@@ -713,6 +808,16 @@ static inline __attribute__((always_inline)) bool evaluate_candidate(
         haystack->score = 1.0f;
     }
 
+    // A worker using a shared `global_threshold` before its own local heap
+    // fills may receive a positive partial score below `threshold` without
+    // proving a complete match. Never insert any candidate scoring strictly
+    // below `threshold` into the local heap (it cannot reach the global
+    // top-`limit` anyway); keeping its nonzero `haystack->score` leaves it
+    // eligible for future query extensions.
+    if (sort_by_score && haystack->score < threshold) {
+        return true;
+    }
+
     if (heap->count == limit) {
         // Full heap: replace the worst entry (root) in place if this candidate
         // beats it, avoiding an insert-then-extract.
@@ -721,6 +826,11 @@ static inline __attribute__((always_inline)) bool evaluate_candidate(
             if (sort_by_score) {
                 float new_threshold = HEAP_PEEK(heap)->score;
                 if (new_threshold > threshold) {
+                    if (global_threshold_bits) {
+                        new_threshold = publish_global_threshold(
+                            global_threshold_bits, new_threshold
+                        );
+                    }
                     *threshold_p = new_threshold;
                     *max_viable_length_p = commandt_score_max_viable_length(
                         needle_length, new_threshold
@@ -732,9 +842,16 @@ static inline __attribute__((always_inline)) bool evaluate_candidate(
         heap_insert(heap, haystack);
         if (sort_by_score && heap->count == limit) {
             float new_threshold = HEAP_PEEK(heap)->score;
-            *threshold_p = new_threshold;
-            *max_viable_length_p =
-                commandt_score_max_viable_length(needle_length, new_threshold);
+            if (new_threshold > threshold) {
+                if (global_threshold_bits) {
+                    new_threshold = publish_global_threshold(
+                        global_threshold_bits, new_threshold
+                    );
+                }
+                *threshold_p = new_threshold;
+                *max_viable_length_p =
+                    commandt_score_max_viable_length(needle_length, new_threshold);
+            }
         }
     }
 
@@ -753,32 +870,44 @@ static __attribute__((noinline)) unsigned compact_active_list(
     size_t needle_length,
     unsigned limit,
     float *threshold_p,
-    size_t *max_viable_length_p
+    size_t *max_viable_length_p,
+    _Atomic uint32_t *global_threshold_bits
 ) {
     uint32_t *indices = slot->indices;
     unsigned in_count = slot->count;
     unsigned out_count = 0;
     float threshold = *threshold_p;
     size_t max_viable_length = *max_viable_length_p;
-    for (unsigned j = 0; j < in_count; j++) {
-        uint32_t idx = indices[j];
-        haystack_t *haystack = haystacks + idx;
-        assert(haystack->score != 0.0f);
-        if (evaluate_candidate(
-                haystack,
-                matcher,
-                scratch,
-                heap,
-                ignore_case,
-                true,
-                sort_by_score,
-                needle_bitmask,
-                needle_length,
-                limit,
-                &threshold,
-                &max_viable_length
-            )) {
-            indices[out_count++] = idx;
+    for (unsigned chunk_start = 0; chunk_start < in_count;
+         chunk_start += CHUNK_SIZE) {
+        refresh_global_threshold(
+            global_threshold_bits, needle_length, &threshold, &max_viable_length
+        );
+        unsigned chunk_end = chunk_start + CHUNK_SIZE;
+        if (chunk_end > in_count) {
+            chunk_end = in_count;
+        }
+        for (unsigned j = chunk_start; j < chunk_end; j++) {
+            uint32_t idx = indices[j];
+            haystack_t *haystack = haystacks + idx;
+            assert(haystack->score != 0.0f);
+            if (evaluate_candidate(
+                    haystack,
+                    matcher,
+                    scratch,
+                    heap,
+                    ignore_case,
+                    true,
+                    sort_by_score,
+                    needle_bitmask,
+                    needle_length,
+                    limit,
+                    &threshold,
+                    &max_viable_length,
+                    global_threshold_bits
+                )) {
+                indices[out_count++] = idx;
+            }
         }
     }
     *threshold_p = threshold;
@@ -805,7 +934,8 @@ static __attribute__((noinline)) void scan_tail_active(
     size_t needle_length,
     unsigned limit,
     float *threshold_p,
-    size_t *max_viable_length_p
+    size_t *max_viable_length_p,
+    _Atomic uint32_t *global_threshold_bits
 ) {
     uint32_t *active_indices = active->indices;
     unsigned active_capacity = active->capacity;
@@ -815,6 +945,9 @@ static __attribute__((noinline)) void scan_tail_active(
     for (unsigned chunk_start = start + worker_index * chunk_size;
          chunk_start < candidate_count;
          chunk_start += worker_count * chunk_size) {
+        refresh_global_threshold(
+            global_threshold_bits, needle_length, &threshold, &max_viable_length
+        );
         unsigned chunk_end = chunk_start + chunk_size;
         if (chunk_end > candidate_count) {
             chunk_end = candidate_count;
@@ -832,7 +965,8 @@ static __attribute__((noinline)) void scan_tail_active(
                     needle_length,
                     limit,
                     &threshold,
-                    &max_viable_length
+                    &max_viable_length,
+                    global_threshold_bits
                 )) {
                 if (__builtin_expect(out_count == active_capacity, 0)) {
                     active_list_grow(active, out_count + 1);
@@ -867,7 +1001,8 @@ static __attribute__((noinline)) void scan_chunks_unrecorded(
     size_t needle_length,
     unsigned limit,
     float *threshold_p,
-    size_t *max_viable_length_p
+    size_t *max_viable_length_p,
+    _Atomic uint32_t *global_threshold_bits
 ) {
     float threshold = *threshold_p;
     size_t max_viable_length = *max_viable_length_p;
@@ -889,12 +1024,16 @@ static __attribute__((noinline)) void scan_chunks_unrecorded(
             needle_length,
             limit,
             &threshold,
-            &max_viable_length
+            &max_viable_length,
+            global_threshold_bits
         );
     }
 
     for (unsigned chunk_start = next_chunk_start; chunk_start < candidate_count;
          chunk_start += worker_count * chunk_size) {
+        refresh_global_threshold(
+            global_threshold_bits, needle_length, &threshold, &max_viable_length
+        );
         unsigned chunk_end = chunk_start + chunk_size;
         if (chunk_end > candidate_count) {
             chunk_end = candidate_count;
@@ -916,7 +1055,8 @@ static __attribute__((noinline)) void scan_chunks_unrecorded(
                 needle_length,
                 limit,
                 &threshold,
-                &max_viable_length
+                &max_viable_length,
+                global_threshold_bits
             );
         }
     }
@@ -931,7 +1071,9 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
     matcher_t *matcher = worker_args->matcher;
     score_scratch_t *scratch = worker_args->scratch;
     active_list_t *active = worker_args->active;
+    _Atomic uint32_t *global_threshold_bits = worker_args->global_threshold_bits;
     bool ignore_case = worker_args->ignore_case;
+    bool sort_by_score = worker_args->sort_by_score;
     unsigned candidate_count = worker_args->candidate_count;
     size_t needle_length = matcher->needle_length;
     bool narrowing = matcher->last_needle != NULL;
@@ -939,24 +1081,18 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
     uint32_t needle_bitmask = matcher->needle_bitmask;
     unsigned limit = matcher->limit;
 
-    // The empty query and the lone "." query are ordered alphabetically;
-    // otherwise we sort by score.
-    bool sort_by_score =
-        !(needle_length == 0 ||
-          (needle_length == 1 && matcher->needle[0] == '.'));
+    assert(!global_threshold_bits || sort_by_score);
 
     heap_t *heap = heap_new(limit);
 
-    // Once the heap is full on a score-sorted query, `threshold` tracks the
-    // smallest score it holds and `max_viable_length` tracks the longest
-    // candidate that can still reach `threshold`. Both are updated only when
-    // the heap fills or `heap_replace_top()` raises the root's score.
+    // Effective pruning threshold: the maximum of this worker's full-heap root
+    // score and the highest `global_threshold` observed from other workers.
+    // `max_viable_length` tracks the longest candidate that can still reach
+    // `threshold`. Both are updated only when `threshold` strictly increases.
     float threshold = 0.0f;
     size_t max_viable_length = SIZE_MAX;
 
-    // Each worker will process a chunk of 64 consecutive candidates at a time
-    // in order to maximize benefit of the CPU cache.
-    unsigned chunk_size = 64;
+    unsigned chunk_size = CHUNK_SIZE;
 
     if (worker_args->use_active) {
         unsigned active_covered = worker_args->active_covered;
@@ -979,7 +1115,8 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
                         needle_length,
                         limit,
                         &threshold,
-                        &max_viable_length
+                        &max_viable_length,
+                        global_threshold_bits
                     );
                 }
             }
@@ -999,7 +1136,8 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
                 needle_length,
                 limit,
                 &threshold,
-                &max_viable_length
+                &max_viable_length,
+                global_threshold_bits
             );
         }
 
@@ -1022,7 +1160,8 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
                 needle_length,
                 limit,
                 &threshold,
-                &max_viable_length
+                &max_viable_length,
+                global_threshold_bits
             );
         }
 
@@ -1038,6 +1177,9 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
         for (unsigned chunk_start = worker_index * chunk_size;
              chunk_start < candidate_count;
              chunk_start += worker_count * chunk_size) {
+            refresh_global_threshold(
+                global_threshold_bits, needle_length, &threshold, &max_viable_length
+            );
             unsigned chunk_end = chunk_start + chunk_size;
             if (chunk_end > candidate_count) {
                 chunk_end = candidate_count;
@@ -1061,7 +1203,8 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
                         needle_length,
                         limit,
                         &threshold,
-                        &max_viable_length
+                        &max_viable_length,
+                        global_threshold_bits
                     )) {
                     if (__builtin_expect(active_count >= record_limit, 0)) {
                         active->count = 0;
@@ -1084,7 +1227,8 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
                             needle_length,
                             limit,
                             &threshold,
-                            &max_viable_length
+                            &max_viable_length,
+                            global_threshold_bits
                         );
                         return heap;
                     }
@@ -1119,7 +1263,8 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
         needle_length,
         limit,
         &threshold,
-        &max_viable_length
+        &max_viable_length,
+        global_threshold_bits
     );
 
     return heap;

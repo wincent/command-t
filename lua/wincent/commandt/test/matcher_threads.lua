@@ -250,4 +250,109 @@ describe('single-threaded versus pooled matchers', function()
       expect(pooled.match(query)).to_equal(expected)
     end
   end)
+
+  it(
+    'shares global_threshold across workers without dropping ties, leaking partial scores, or breaking narrowing',
+    function()
+      local paths = {}
+      for i = 1, 4096 do
+        paths[i] = string.format('0000-%04d', i)
+      end
+
+      -- Worker 0's first chunk (1..64) has `limit` concentrated equal-scoring
+      -- matches that immediately raise `global_threshold`.
+      paths[1] = 'z5/ab'
+      paths[2] = 'z4/ab'
+      paths[3] = 'z3/ab'
+      paths[4] = 'z2/ab'
+      paths[5] = 'z1/ab'
+
+      -- Other workers have:
+      -- 1. Weak early matches in chunk 0 (inserted before global_threshold rises).
+      paths[65] = 'a/' .. string.rep('p', 40) .. '/b/weak1'
+      paths[129] = 'a/' .. string.rep('p', 40) .. '/b/weak2'
+
+      -- 2. Hidden-dot candidates that pass reverse prescan for "ab" and can
+      --    return a positive partial score under mid-DP threshold pruning without
+      --    proving a complete match.
+      for chunk = 1, 10 do
+        local base = chunk * 256
+        paths[base + 65] = 'a' .. string.rep('x', 30) .. '/.hidden/b'
+        paths[base + 129] = 'a' .. string.rep('y', 30) .. '/.hidden/b'
+        paths[base + 193] = 'a' .. string.rep('z', 30) .. '/.hidden/b'
+      end
+
+      -- 3. Long candidates length-pruned under `global_threshold` that must still
+      --    be found when the query is extended (including after a failed query).
+      paths[2049 + 64] = 'ab/' .. string.rep('m', 120) .. '/target1'
+      paths[2049 + 128] = 'ab/' .. string.rep('n', 120) .. '/target2'
+      paths[2049 + 192] = 'a' .. string.rep('k', 40) .. 'b/midtarget'
+
+      -- 4. Late exact-score ties in other workers that win alphabetically over
+      --    Worker 0's `z*/ab` entries, plus one strictly higher match in Worker 2.
+      paths[3840 + 65] = 'a1/ab'
+      paths[3840 + 129] = 'a2/ab'
+      paths[3840 + 193] = 'a3/ab'
+      paths[3584 + 129] = 'ab'
+
+      local single = get_matcher(paths, { height = 5, threads = 1 })
+      local two = get_matcher(paths, { height = 5, threads = 2 })
+      local four = get_matcher(paths, { height = 5, threads = 4 })
+      local eight = get_matcher(paths, { height = 5, threads = 8 })
+
+      -- First run a failing query to cache 0.0f everywhere, then replace with
+      -- "ab" (!narrowing) so length-pruned candidates must reset stale zeros to
+      -- UNSET_SCORE, then extend, and finally run alphabetical queries.
+      local queries = {
+        'qqq',
+        'ab',
+        'abtarget1',
+        'ab',
+        'abtarget2',
+        'ab',
+        'abmidtarget',
+        '.',
+        '',
+        'ab',
+      }
+      for _, query in ipairs(queries) do
+        local fresh = get_matcher(paths, { height = 5, threads = 1 })
+        local expected = fresh.match(query)
+        expect(single.match(query)).to_equal(expected)
+        expect(two.match(query)).to_equal(expected)
+        expect(four.match(query)).to_equal(expected)
+        expect(eight.match(query)).to_equal(expected)
+      end
+    end
+  )
+
+  it('agrees when global_threshold operates during pooled active-list compaction', function()
+    local paths = {}
+    -- 4,200 candidates: ~1,600 match "a" (<= 50% and >= THREAD_THRESHOLD), so
+    -- narrowing from "a" to "ab" runs pooled `compact_active_list`.
+    for i = 1, 2600 do
+      paths[#paths + 1] = string.format('0000-%04d', i)
+    end
+    for i = 1, 1600 do
+      paths[#paths + 1] = string.format('a/%s/%04d/b', string.rep('x', 20 + (i % 60)), i)
+    end
+    -- Concentrate strong matches in one worker stripe and exact ties + long
+    -- extension targets in other stripes.
+    paths[2601] = 'z3/ab'
+    paths[2602] = 'z2/ab'
+    paths[2603] = 'z1/ab'
+    paths[2601 + 256 + 64] = 'a1/ab'
+    paths[2601 + 256 + 128] = 'a2/ab'
+    paths[2601 + 512 + 192] = 'a/' .. string.rep('w', 100) .. '/b/tailtarget'
+
+    local single = get_matcher(paths, { height = 3, threads = 1 })
+    local pooled = get_matcher(paths, { height = 3, threads = 4 })
+
+    for _, query in ipairs({ '', 'a', 'ab', 'abtailtarget', 'ab', 'a', '' }) do
+      local fresh = get_matcher(paths, { height = 3, threads = 1 })
+      local expected = fresh.match(query)
+      expect(single.match(query)).to_equal(expected)
+      expect(pooled.match(query)).to_equal(expected)
+    end
+  end)
 end)
