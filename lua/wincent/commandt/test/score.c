@@ -9,7 +9,7 @@
 
 #include "xmalloc.h"
 
-_Static_assert(sizeof(haystack_t) == 24, "Keep per-candidate storage at 24 bytes");
+_Static_assert(sizeof(haystack_t) == 16, "Keep per-candidate storage at 16 bytes");
 
 static unsigned allocation_count;
 
@@ -44,15 +44,18 @@ float commandt_test_score(
     bool always_show_dot_files,
     bool never_show_dot_files
 ) {
+    size_t candidate_length = strlen(candidate);
     str_t string = {
         .contents = candidate,
-        .length = strlen(candidate),
+        .length = candidate_length,
         .capacity = -1,
     };
     haystack_t haystack = {
-        .candidate = &string,
         .bitmask = UNSET_HAYSTACK_BITMASK,
         .score = UNSET_SCORE,
+        .length = candidate_length > (size_t)UINT32_MAX
+            ? UINT32_MAX
+            : (uint32_t)candidate_length,
         .first_dot = UNSET_FIRST_DOT,
     };
     matcher_t matcher = {
@@ -63,5 +66,5 @@ float commandt_test_score(
         .never_show_dot_files = never_show_dot_files,
     };
     allocation_count = 0;
-    return commandt_score(&haystack, &matcher, ignore_case, 0.0f);
+    return commandt_score(&haystack, &string, &matcher, ignore_case, 0.0f);
 }

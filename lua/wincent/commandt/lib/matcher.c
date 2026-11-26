@@ -24,7 +24,7 @@
 #include "commandt.h" /* for active_list_t, haystack_t, matcher_t, scanner_t */
 #include "compare.h" /* for commandt_cmp_alpha(), commandt_cmp_score() */
 #include "die.h" /* for die() */
-#include "heap.h" /* for HEAP_PEEK(), heap_free(), heap_insert(), heap_new(), heap_replace_top() */
+#include "heap.h" /* for HEAP_PEEK(), heap_entry_t, heap_free(), heap_insert(), heap_new(), heap_replace_top() */
 #include "scanner.h" /* for scanner_count_snapshot() */
 #include "score.h" /* for commandt_haystack_bitmask_computed(), commandt_score_max_viable_length(), commandt_score_scratch_destroy(), commandt_score_scratch_init(), commandt_score_with_scratch(), score_scratch_t */
 #include "str.h" /* for str_t */
@@ -60,6 +60,11 @@ _Static_assert(
 // (and hardware prefetch pairing); it is harmless over-padding on x86-64's
 // 64-byte lines.
 #define CACHELINE 128
+
+_Static_assert(
+    (CHUNK_SIZE * sizeof(haystack_t)) % CACHELINE == 0,
+    "Worker haystack chunks must be cache-line aligned"
+);
 
 typedef struct {
     unsigned worker_count;
@@ -291,10 +296,12 @@ static void pool_destroy(matcher_pool_t *pool) {
     free(pool);
 }
 
-static inline void haystack_init(haystack_t *haystack, str_t *candidate) {
-    haystack->candidate = candidate;
+static inline void haystack_init(haystack_t *haystack, const str_t *candidate) {
     haystack->bitmask = UNSET_HAYSTACK_BITMASK;
     haystack->score = UNSET_SCORE;
+    haystack->length = candidate->length > (size_t)UINT32_MAX
+        ? UINT32_MAX
+        : (uint32_t)candidate->length;
     haystack->first_dot = UNSET_FIRST_DOT;
 }
 
@@ -515,7 +522,8 @@ result_t *commandt_matcher_run(matcher_t *matcher, const char *needle) {
 
     // Get unsorted matches.
 
-    haystack_t **matches = xmalloc(worker_count * limit * sizeof(haystack_t *));
+    heap_entry_t *matches =
+        xmalloc((size_t)worker_count * limit * sizeof(heap_entry_t));
 
     // Wake `worker_count - 1` pooled background workers to process their stripes
     // in parallel, then process the final stripe on this (the calling) thread
@@ -566,7 +574,7 @@ result_t *commandt_matcher_run(matcher_t *matcher, const char *needle) {
         unsigned offset = matches_count;
         matches_count += heap->count;
         memcpy(
-            matches + offset, heap->entries, heap->count * sizeof(haystack_t *)
+            matches + offset, heap->entries, heap->count * sizeof(heap_entry_t)
         );
         heap_free(heap);
     }
@@ -579,7 +587,7 @@ result_t *commandt_matcher_run(matcher_t *matcher, const char *needle) {
         unsigned offset = matches_count;
         matches_count += heap->count;
         memcpy(
-            matches + offset, heap->entries, heap->count * sizeof(haystack_t *)
+            matches + offset, heap->entries, heap->count * sizeof(heap_entry_t)
         );
         heap_free(heap);
     }
@@ -621,19 +629,19 @@ result_t *commandt_matcher_run(matcher_t *matcher, const char *needle) {
     unsigned count = matches_count;
     if (!sort_by_score) {
         // Alphabetic order if search string is only "" or "."
-        qsort(matches, count, sizeof(haystack_t *), cmp_alpha_p);
+        qsort(matches, count, sizeof(heap_entry_t), cmp_alpha_p);
     } else {
-        qsort(matches, count, sizeof(haystack_t *), cmp_score_p);
+        qsort(matches, count, sizeof(heap_entry_t), cmp_score_p);
     }
 
     result_t *results = xmalloc(sizeof(result_t));
-    results->matches = xmalloc(limit * sizeof(const char *));
+    results->matches = xmalloc(limit * sizeof(str_t *));
     results->match_count = 0;
     results->candidate_count = candidate_count;
 
-    for (long i = 0; i < count && results->match_count < limit; i++) {
-        if (matches[i]->score > 0.0f) {
-            results->matches[results->match_count++] = matches[i]->candidate;
+    for (unsigned i = 0; i < count && results->match_count < limit; i++) {
+        if (matches[i].score > 0.0f) {
+            results->matches[results->match_count++] = matches[i].candidate;
         }
     }
 
@@ -669,18 +677,18 @@ static uint32_t calculate_bitmask(const char *str, unsigned long length) {
  * Comparison function for use with `qsort()`.
  */
 static int cmp_alpha_p(const void *a, const void *b) {
-    haystack_t *a_haystack = *((haystack_t **)a);
-    haystack_t *b_haystack = *((haystack_t **)b);
-    return commandt_cmp_alpha(a_haystack, b_haystack);
+    const heap_entry_t *a_entry = a;
+    const heap_entry_t *b_entry = b;
+    return commandt_cmp_alpha(a_entry, b_entry);
 }
 
 /**
  * Comparison function for use with `qsort()`.
  */
 static int cmp_score_p(const void *a, const void *b) {
-    haystack_t *a_haystack = *((haystack_t **)a);
-    haystack_t *b_haystack = *((haystack_t **)b);
-    return commandt_cmp_score(a_haystack, b_haystack);
+    const heap_entry_t *a_entry = a;
+    const heap_entry_t *b_entry = b;
+    return commandt_cmp_score(a_entry, b_entry);
 }
 
 static inline uint32_t float_to_bits(float value) {
@@ -740,6 +748,7 @@ static inline void refresh_global_threshold(
  */
 static inline __attribute__((always_inline)) bool evaluate_candidate(
     haystack_t *haystack,
+    str_t *candidate,
     matcher_t *matcher,
     score_scratch_t *scratch,
     heap_t *heap,
@@ -754,9 +763,9 @@ static inline __attribute__((always_inline)) bool evaluate_candidate(
     _Atomic uint32_t *global_threshold_bits
 ) {
     // Run the bitmask prefilter before length pruning: `bitmask` sits in L1
-    // alongside `score`, so candidates missing a required letter avoid touching
-    // `scanner->candidates` and are permanently marked `0.0f` for subsequent
-    // query extensions.
+    // alongside `score` and `length`, so candidates missing a required letter
+    // are permanently marked `0.0f` for subsequent query extensions without
+    // touching `scanner->candidates`.
     if (needle_bitmask != 0) {
         uint32_t bitmask = haystack->bitmask;
         if (commandt_haystack_bitmask_computed(bitmask) &&
@@ -768,7 +777,10 @@ static inline __attribute__((always_inline)) bool evaluate_candidate(
 
     size_t max_viable_length = *max_viable_length_p;
     if (max_viable_length != SIZE_MAX &&
-        haystack->candidate->length > max_viable_length) {
+        (haystack->length > max_viable_length ||
+         (__builtin_expect(max_viable_length >= (size_t)UINT32_MAX, 0) &&
+          haystack->length == UINT32_MAX &&
+          candidate->length > max_viable_length))) {
         // We did not establish whether this candidate matches the current
         // query. A stale zero would incorrectly mark it as a known non-match if
         // the query is then extended.
@@ -784,29 +796,30 @@ static inline __attribute__((always_inline)) bool evaluate_candidate(
     // for never-show's whole-path filtering. The dot-index cache is not needed
     // when hidden components are always allowed.
     float threshold = *threshold_p;
+    float score;
     if (!sort_by_score && needle_length == 1 && !matcher->never_show_dot_files &&
         commandt_haystack_bitmask_computed(haystack->bitmask) &&
         (matcher->always_show_dot_files ||
          haystack->first_dot != UNSET_FIRST_DOT)) {
-        const str_t *candidate = haystack->candidate;
-        haystack->score =
-            memchr(candidate->contents, '.', candidate->length) ? 1.0f : 0.0f;
+        score = memchr(candidate->contents, '.', candidate->length) ? 1.0f : 0.0f;
     } else {
-        haystack->score = commandt_score_with_scratch(
-            haystack, matcher, ignore_case, threshold, scratch
+        score = commandt_score_with_scratch(
+            haystack, candidate, matcher, ignore_case, threshold, scratch
         );
     }
 
-    if (haystack->score == 0.0f) {
+    if (score == 0.0f) {
+        haystack->score = 0.0f;
         return false;
     }
 
     // Alphabetical queries must select, not just display, results in
     // alphabetical order. Equal positive scores make the heap use its
     // alphabetical tiebreaker. Preserve negative exclusion scores.
-    if (!sort_by_score && haystack->score > 0.0f) {
-        haystack->score = 1.0f;
+    if (!sort_by_score && score > 0.0f) {
+        score = 1.0f;
     }
+    haystack->score = score;
 
     // A worker using a shared `global_threshold` before its own local heap
     // fills may receive a positive partial score below `threshold` without
@@ -814,17 +827,21 @@ static inline __attribute__((always_inline)) bool evaluate_candidate(
     // below `threshold` into the local heap (it cannot reach the global
     // top-`limit` anyway); keeping its nonzero `haystack->score` leaves it
     // eligible for future query extensions.
-    if (sort_by_score && haystack->score < threshold) {
+    if (sort_by_score && score < threshold) {
         return true;
     }
 
+    heap_entry_t entry = {
+        .score = score,
+        .candidate = candidate,
+    };
     if (heap->count == limit) {
         // Full heap: replace the worst entry (root) in place if this candidate
         // beats it, avoiding an insert-then-extract.
-        if (commandt_cmp_score(haystack, HEAP_PEEK(heap)) < 0) {
-            heap_replace_top(heap, haystack);
+        if (commandt_cmp_score(&entry, &HEAP_PEEK(heap)) < 0) {
+            heap_replace_top(heap, entry);
             if (sort_by_score) {
-                float new_threshold = HEAP_PEEK(heap)->score;
+                float new_threshold = HEAP_PEEK(heap).score;
                 if (new_threshold > threshold) {
                     if (global_threshold_bits) {
                         new_threshold = publish_global_threshold(
@@ -839,9 +856,9 @@ static inline __attribute__((always_inline)) bool evaluate_candidate(
             }
         }
     } else {
-        heap_insert(heap, haystack);
+        heap_insert(heap, entry);
         if (sort_by_score && heap->count == limit) {
-            float new_threshold = HEAP_PEEK(heap)->score;
+            float new_threshold = HEAP_PEEK(heap).score;
             if (new_threshold > threshold) {
                 if (global_threshold_bits) {
                     new_threshold = publish_global_threshold(
@@ -861,6 +878,7 @@ static inline __attribute__((always_inline)) bool evaluate_candidate(
 static __attribute__((noinline)) unsigned compact_active_list(
     active_list_t *slot,
     haystack_t *haystacks,
+    str_t *candidates,
     matcher_t *matcher,
     score_scratch_t *scratch,
     heap_t *heap,
@@ -893,6 +911,7 @@ static __attribute__((noinline)) unsigned compact_active_list(
             assert(haystack->score != 0.0f);
             if (evaluate_candidate(
                     haystack,
+                    candidates + idx,
                     matcher,
                     scratch,
                     heap,
@@ -925,6 +944,7 @@ static __attribute__((noinline)) void scan_tail_active(
     unsigned worker_count,
     unsigned chunk_size,
     haystack_t *haystacks,
+    str_t *candidates,
     matcher_t *matcher,
     score_scratch_t *scratch,
     heap_t *heap,
@@ -955,6 +975,7 @@ static __attribute__((noinline)) void scan_tail_active(
         for (unsigned i = chunk_start; i < chunk_end; i++) {
             if (evaluate_candidate(
                     haystacks + i,
+                    candidates + i,
                     matcher,
                     scratch,
                     heap,
@@ -991,6 +1012,7 @@ static __attribute__((noinline)) void scan_chunks_unrecorded(
     unsigned worker_count,
     unsigned chunk_size,
     haystack_t *haystacks,
+    str_t *candidates,
     matcher_t *matcher,
     score_scratch_t *scratch,
     heap_t *heap,
@@ -1014,6 +1036,7 @@ static __attribute__((noinline)) void scan_chunks_unrecorded(
         }
         evaluate_candidate(
             haystack,
+            candidates + i,
             matcher,
             scratch,
             heap,
@@ -1045,6 +1068,7 @@ static __attribute__((noinline)) void scan_chunks_unrecorded(
             }
             evaluate_candidate(
                 haystack,
+                candidates + i,
                 matcher,
                 scratch,
                 heap,
@@ -1078,6 +1102,7 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
     size_t needle_length = matcher->needle_length;
     bool narrowing = matcher->last_needle != NULL;
     haystack_t *haystacks = matcher->haystacks;
+    str_t *candidates = matcher->scanner->candidates;
     uint32_t needle_bitmask = matcher->needle_bitmask;
     unsigned limit = matcher->limit;
 
@@ -1106,6 +1131,7 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
                     compact_active_list(
                         &pool->workers[w].active,
                         haystacks,
+                        candidates,
                         matcher,
                         scratch,
                         heap,
@@ -1127,6 +1153,7 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
             out_count = compact_active_list(
                 active,
                 haystacks,
+                candidates,
                 matcher,
                 scratch,
                 heap,
@@ -1151,6 +1178,7 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
                 worker_count,
                 chunk_size,
                 haystacks,
+                candidates,
                 matcher,
                 scratch,
                 heap,
@@ -1193,6 +1221,7 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
                 }
                 if (evaluate_candidate(
                         haystack,
+                        candidates + i,
                         matcher,
                         scratch,
                         heap,
@@ -1217,6 +1246,7 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
                             worker_count,
                             chunk_size,
                             haystacks,
+                            candidates,
                             matcher,
                             scratch,
                             heap,
@@ -1253,6 +1283,7 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
         worker_count,
         chunk_size,
         haystacks,
+        candidates,
         matcher,
         scratch,
         heap,

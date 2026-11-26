@@ -5,10 +5,13 @@
 
 #include "heap.h"
 
+#include <stddef.h> /* for size_t */
 #include <stdlib.h> /* for free(), NULL */
 
 #include "compare.h" /* for commandt_cmp_score() */
 #include "xmalloc.h" /* for xmalloc() */
+
+_Static_assert(sizeof(heap_entry_t) == 16, "Keep heap entries compact at 16 bytes");
 
 #define HEAP_PARENT(index) ((index - 1) / 2)
 #define HEAP_LEFT(index) (2 * index + 1)
@@ -25,7 +28,7 @@ heap_t *heap_new(unsigned capacity) {
 
     heap->capacity = capacity;
     heap->count = 0;
-    heap->entries = xmalloc(capacity * sizeof(haystack_t *));
+    heap->entries = xmalloc((size_t)capacity * sizeof(heap_entry_t));
 
     return heap;
 }
@@ -35,13 +38,13 @@ void heap_free(heap_t *heap) {
     free(heap);
 }
 
-void heap_replace_top(heap_t *heap, haystack_t *value) {
+void heap_replace_top(heap_t *heap, heap_entry_t value) {
     // Overwrite the root (current worst) and sift it down into place.
     heap->entries[0] = value;
     heap_heapify(heap, 0);
 }
 
-void heap_insert(heap_t *heap, haystack_t *value) {
+void heap_insert(heap_t *heap, heap_entry_t value) {
     unsigned idx, parent_idx;
 
     // If at capacity, ignore.
@@ -69,9 +72,7 @@ void heap_insert(heap_t *heap, haystack_t *value) {
  * Hard-coded to use (inlined) `commandt_cmp_score()` for speed.
  */
 static int heap_compare(heap_t *heap, unsigned a_idx, unsigned b_idx) {
-    const haystack_t *a = heap->entries[a_idx];
-    const haystack_t *b = heap->entries[b_idx];
-    return commandt_cmp_score(a, b);
+    return commandt_cmp_score(&heap->entries[a_idx], &heap->entries[b_idx]);
 }
 
 /**
@@ -103,7 +104,7 @@ static int heap_property(heap_t *heap, unsigned parent_idx, unsigned child_idx) 
  * Swaps the values at indexes `a` and `b` within `heap`.
  */
 static void heap_swap(heap_t *heap, unsigned a, unsigned b) {
-    haystack_t *tmp = heap->entries[a];
+    heap_entry_t tmp = heap->entries[a];
     heap->entries[a] = heap->entries[b];
     heap->entries[b] = tmp;
 }

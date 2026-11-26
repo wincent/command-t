@@ -12,6 +12,7 @@
 #include <stdint.h> /* for uint32_t */
 
 #include "commandt.h" /* for haystack_t, matcher_t, score_scratch_t */
+#include "str.h" /* for str_t */
 
 // Needle masks use only bits 0..25, so bit 31 can track whether a candidate
 // mask has been computed without affecting the subset test.
@@ -88,7 +89,11 @@ void commandt_score_scratch_destroy(score_scratch_t *scratch);
  * contract for cached values retained by pre-score pruning.
  */
 float commandt_score(
-    haystack_t *haystack, matcher_t *matcher, bool ignore_case, float threshold
+    haystack_t *haystack,
+    const str_t *candidate,
+    matcher_t *matcher,
+    bool ignore_case,
+    float threshold
 );
 
 /**
@@ -97,6 +102,7 @@ float commandt_score(
  */
 float commandt_score_with_scratch(
     haystack_t *haystack,
+    const str_t *candidate,
     matcher_t *matcher,
     bool ignore_case,
     float threshold,

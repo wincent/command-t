@@ -8,7 +8,7 @@
 
 #include <stdbool.h> /* for bool */
 #include <stddef.h> /* for size_t */
-#include <stdint.h> /* for uint32_t */
+#include <stdint.h> /* for int32_t, uint32_t */
 
 #include "str.h" /* for str_t */
 
@@ -22,7 +22,6 @@
  * Represents a single "haystack" (ie. a string to be searched for the needle).
  */
 typedef struct {
-    str_t *candidate;
     uint32_t bitmask;
 
     /**
@@ -51,13 +50,22 @@ typedef struct {
     float score;
 
     /**
+     * Cached copy of `scanner->candidates[i].length`, saturated at `UINT32_MAX`
+     * so pre-score length pruning avoids touching `scanner->candidates`. When
+     * `length == UINT32_MAX` and `max_viable_length >= UINT32_MAX`, callers
+     * fall back to `scanner->candidates[i].length`.
+     */
+    uint32_t length;
+
+    /**
      * Index of the leftmost "forbidden" dot (a "." beginning a hidden path
      * component: at index 0 or immediately after a "/"), or NO_FORBIDDEN_DOT if
-     * there is none. UNSET_FIRST_DOT means it has not been scanned yet.
-     * This is a property of the candidate alone, so it is computed lazily and
-     * reused across queries, including empty queries during streaming.
+     * there is none. UNSET_FIRST_DOT means it has not been scanned yet (or
+     * exceeded INT32_MAX and could not be cached). This is a property of the
+     * candidate alone, so it is computed lazily and reused across queries,
+     * including empty queries during streaming.
      */
-    ssize_t first_dot;
+    int32_t first_dot;
 } haystack_t;
 
 /**
