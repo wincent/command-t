@@ -22,7 +22,7 @@
 #endif
 
 #include "commandt.h" /* for active_list_t, haystack_t, matcher_t, scanner_t */
-#include "compare.h" /* for commandt_cmp_alpha(), commandt_cmp_score() */
+#include "compare.h" /* for commandt_cmp_alpha(), commandt_cmp_score(), commandt_cmp_str() */
 #include "die.h" /* for die() */
 #include "heap.h" /* for HEAP_PEEK(), heap_entry_t, heap_free(), heap_insert(), heap_new(), heap_replace_top() */
 #include "scanner.h" /* for scanner_count_snapshot() */
@@ -762,6 +762,8 @@ static inline __attribute__((always_inline)) bool evaluate_candidate(
     size_t *max_viable_length_p,
     _Atomic uint32_t *global_threshold_bits
 ) {
+    assert(needle_length > 0);
+
     // Run the bitmask prefilter before length pruning: `bitmask` sits in L1
     // alongside `score` and `length`, so candidates missing a required letter
     // are permanently marked `0.0f` for subsequent query extensions without
@@ -813,10 +815,12 @@ static inline __attribute__((always_inline)) bool evaluate_candidate(
         return false;
     }
 
-    // Alphabetical queries must select, not just display, results in
+    assert(score > 0.0f);
+
+    // Alphabetical queries (lone ".") must select, not just display, results in
     // alphabetical order. Equal positive scores make the heap use its
-    // alphabetical tiebreaker. Preserve negative exclusion scores.
-    if (!sort_by_score && score > 0.0f) {
+    // alphabetical tiebreaker.
+    if (!sort_by_score) {
         score = 1.0f;
     }
     haystack->score = score;
@@ -1089,6 +1093,90 @@ static __attribute__((noinline)) void scan_chunks_unrecorded(
     *max_viable_length_p = max_viable_length;
 }
 
+static __attribute__((noinline)) void scan_empty(
+    unsigned worker_index,
+    unsigned worker_count,
+    unsigned chunk_size,
+    unsigned candidate_count,
+    haystack_t *haystacks,
+    str_t *candidates,
+    matcher_t *matcher,
+    heap_t *heap,
+    unsigned limit
+) {
+    bool filter_dots =
+        matcher->never_show_dot_files || !matcher->always_show_dot_files;
+    const str_t *worst = NULL;
+    int worst0 = -1;
+
+    for (unsigned chunk_start = worker_index * chunk_size;
+         chunk_start < candidate_count;
+         chunk_start += worker_count * chunk_size) {
+        unsigned chunk_end = chunk_start + chunk_size;
+        if (chunk_end > candidate_count) {
+            chunk_end = candidate_count;
+        }
+        haystack_t *haystack = haystacks + chunk_start;
+        str_t *candidate = candidates + chunk_start;
+        unsigned count = chunk_end - chunk_start;
+        for (unsigned j = 0; j < count; j++, haystack++, candidate++) {
+            uint32_t bitmask = haystack->bitmask;
+            int32_t first_dot = haystack->first_dot;
+            if (__builtin_expect(
+                    commandt_haystack_bitmask_computed(bitmask) &&
+                        (first_dot != UNSET_FIRST_DOT || !filter_dots),
+                    1
+                )) {
+                if (__builtin_expect(filter_dots && first_dot >= 0, 0)) {
+                    haystack->score = -1.0f;
+                    continue;
+                }
+                haystack->score = 1.0f;
+            } else {
+                float score = commandt_score_with_scratch(
+                    haystack, candidate, matcher, false, 0.0f, NULL
+                );
+                haystack->score = score;
+                if (score <= 0.0f) {
+                    continue;
+                }
+            }
+
+            if (__builtin_expect(worst != NULL, 1)) {
+                int cand0 = haystack->length > 0
+                    ? (int)(unsigned char)candidate->contents[0]
+                    : -1;
+                if (__builtin_expect(cand0 > worst0, 1)) {
+                    continue;
+                }
+                if (cand0 < worst0 || commandt_cmp_str(candidate, worst) < 0) {
+                    heap_entry_t entry = {
+                        .score = 1.0f,
+                        .candidate = candidate,
+                    };
+                    heap_replace_top(heap, entry);
+                    worst = HEAP_PEEK(heap).candidate;
+                    worst0 = worst->length > 0
+                        ? (int)(unsigned char)worst->contents[0]
+                        : -1;
+                }
+            } else {
+                heap_entry_t entry = {
+                    .score = 1.0f,
+                    .candidate = candidate,
+                };
+                heap_insert(heap, entry);
+                if (heap->count == limit) {
+                    worst = HEAP_PEEK(heap).candidate;
+                    worst0 = worst->length > 0
+                        ? (int)(unsigned char)worst->contents[0]
+                        : -1;
+                }
+            }
+        }
+    }
+}
+
 static heap_t *get_matches(const worker_args_t *worker_args) {
     unsigned worker_count = worker_args->worker_count;
     unsigned worker_index = worker_args->worker_index;
@@ -1118,6 +1206,24 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
     size_t max_viable_length = SIZE_MAX;
 
     unsigned chunk_size = CHUNK_SIZE;
+
+    if (needle_length == 0) {
+        assert(!worker_args->use_active);
+        assert(!worker_args->record_active);
+        assert(!sort_by_score);
+        scan_empty(
+            worker_index,
+            worker_count,
+            chunk_size,
+            candidate_count,
+            haystacks,
+            candidates,
+            matcher,
+            heap,
+            limit
+        );
+        return heap;
+    }
 
     if (worker_args->use_active) {
         unsigned active_covered = worker_args->active_covered;

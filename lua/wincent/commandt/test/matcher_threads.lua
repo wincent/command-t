@@ -355,4 +355,40 @@ describe('single-threaded versus pooled matchers', function()
       expect(pooled.match(query)).to_equal(expected)
     end
   end)
+
+  it('agrees on cold and warmed empty queries across worker stripes, dot policies, and high-bit bytes', function()
+    local paths = {}
+    for i = 1, 1025 do
+      paths[i] = string.format('filler-%04d', i)
+    end
+    paths[1] = '\xff-late'
+    paths[65] = '.hidden-w1'
+    paths[129] = 'dir/.hidden-w2'
+    paths[193] = 'alpha'
+    paths[257] = 'A-top'
+    paths[321] = ''
+    paths[1025] = '\x80-tail'
+
+    for _, extra in ipairs({
+      {},
+      { always_show_dot_files = true },
+      { never_show_dot_files = true },
+    }) do
+      local single_opts = { height = 4, threads = 1 }
+      local pooled_opts = { height = 4, threads = 4 }
+      for k, v in pairs(extra) do
+        single_opts[k] = v
+        pooled_opts[k] = v
+      end
+      local single = get_matcher(paths, single_opts)
+      local pooled = get_matcher(paths, pooled_opts)
+
+      for _, query in ipairs({ '!', '', '', '.hidden', 'alpha', '', '' }) do
+        local fresh = get_matcher(paths, single_opts)
+        local expected = fresh.match(query)
+        expect(single.match(query)).to_equal(expected)
+        expect(pooled.match(query)).to_equal(expected)
+      end
+    end
+  end)
 end)

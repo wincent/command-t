@@ -599,4 +599,130 @@ describe('matcher differential tests', function()
       expect(reused.match(query)).to_equal(fresh.match(query))
     end
   end)
+
+  it('compares non-NUL-terminated candidates strictly within their recorded lengths', function()
+    -- Both pairs have a shorter prefix whose trailing byte in the backing
+    -- buffer sorts AFTER the longer candidate's corresponding byte.
+    local backing = ffi.new('char[16]', 'plainzplainaazaa')
+    local candidates = ffi.new('str_t[4]')
+    candidates[0].contents = backing + 0
+    candidates[0].length = 5 -- "plain" (followed by 'z' in backing buffer)
+    candidates[0].capacity = -1
+    candidates[1].contents = backing + 6
+    candidates[1].length = 6 -- "plaina"
+    candidates[1].capacity = -1
+    candidates[2].contents = backing + 12
+    candidates[2].length = 1 -- "a" (followed by 'z' in backing buffer)
+    candidates[2].capacity = -1
+    candidates[3].contents = backing + 14
+    candidates[3].length = 2 -- "aa"
+    candidates[3].capacity = -1
+    buffers[#buffers + 1] = { backing, candidates }
+
+    local scanner = ffi.gc(c.commandt_scanner_new_str(candidates, 4), c.commandt_scanner_free)
+    scanners[#scanners + 1] = scanner
+
+    local function run(matcher, needle)
+      local result = matcher_run(matcher, needle)
+      local matched = {}
+      for i = 0, result.match_count - 1 do
+        local str = result.matches[i]
+        matched[#matched + 1] = ffi.string(str.contents, str.length)
+      end
+      c.commandt_result_free(ffi.gc(result, nil))
+      return matched
+    end
+
+    local matcher_all = matcher_new(scanner, { height = 4, threads = 1 })
+    local matcher_two = matcher_new(scanner, { height = 2, threads = 1 })
+    matchers[#matchers + 1] = matcher_all
+    matchers[#matchers + 1] = matcher_two
+
+    -- Cold and warmed empty queries must order shorter prefixes first without
+    -- reading past `length`.
+    expect(run(matcher_all, '')).to_equal({ 'a', 'aa', 'plain', 'plaina' })
+    expect(run(matcher_all, '')).to_equal({ 'a', 'aa', 'plain', 'plaina' })
+    expect(run(matcher_two, '')).to_equal({ 'a', 'aa' })
+    expect(run(matcher_two, '')).to_equal({ 'a', 'aa' })
+    expect(run(matcher_all, 'plain')).to_equal({ 'plain', 'plaina' })
+  end)
+
+  it('orders high-bit bytes as unsigned char and handles empty strings in alphabetical comparisons', function()
+    local paths = { '\xff', 'z', 'a', '\x80a', '\xc3\xa9', 'A', '', 'b', '' }
+    local expected_all = { '', '', 'A', 'a', 'b', 'z', '\x80a', '\xc3\xa9', '\xff' }
+
+    local full = get_matcher(paths, { height = #paths })
+    local top_two = get_matcher(paths, { height = 2 })
+    local top_three = get_matcher(paths, { height = 3 })
+
+    -- Cold, warmed repeat, and reset-to-empty must all agree.
+    expect(full.match('')).to_equal(expected_all)
+    expect(full.match('')).to_equal(expected_all)
+    expect(full.match('z')).to_equal({ 'z' })
+    expect(full.match('')).to_equal(expected_all)
+
+    -- Late empty strings and high-bit bytes must update/skip the full heap
+    -- identically when `limit < #paths`.
+    expect(top_two.match('')).to_equal({ '', '' })
+    expect(top_two.match('')).to_equal({ '', '' })
+    expect(top_three.match('')).to_equal({ '', '', 'A' })
+    expect(top_three.match('')).to_equal({ '', '', 'A' })
+
+    -- Equal-scoring non-empty ties also use unsigned byte order on byte >= 1.
+    local tie_paths = { 'a\xff', 'az', 'a\x80', 'aA' }
+    local tie_matcher = get_matcher(tie_paths, { height = 2 })
+    expect(tie_matcher.match('a')).to_equal({ 'aA', 'az' })
+  end)
+
+  it(
+    'agrees on cold and warmed empty queries across dot policies and preserves hidden candidates for extensions',
+    function()
+      local paths = { 'zeta', '.root', 'alpha', 'a/.hidden', 'beta', '' }
+
+      -- Default policy: exclude hidden on empty query, keep score = -1.0f so
+      -- extending "" to ".hidden" or ".root" still finds them.
+      local default_reused = get_matcher(paths, { height = 3 })
+      expect(default_reused.match('!')).to_equal({}) -- Warms bitmask without first_dot.
+      expect(default_reused.match('')).to_equal({ '', 'alpha', 'beta' })
+      expect(default_reused.match('')).to_equal({ '', 'alpha', 'beta' })
+      expect(default_reused.match('.hidden')).to_equal({ 'a/.hidden' })
+      expect(default_reused.match('')).to_equal({ '', 'alpha', 'beta' })
+      expect(default_reused.match('.root')).to_equal({ '.root' })
+
+      -- Spaces-only query normalizes to empty when ignore_spaces is true.
+      expect(default_reused.match('   ')).to_equal({ '', 'alpha', 'beta' })
+      expect(default_reused.match('.root')).to_equal({ '.root' })
+
+      -- All-hidden scanner: empty query returns {} (never inserts -1.0f into
+      -- heap), yet extending to ".git" still finds it.
+      local hidden_only = get_matcher({ '.git', 'a/.env' }, { height = 2 })
+      expect(hidden_only.match('')).to_equal({})
+      expect(hidden_only.match('')).to_equal({})
+      expect(hidden_only.match('.git')).to_equal({ '.git' })
+      expect(hidden_only.match('!')).to_equal({})
+      expect(hidden_only.match('')).to_equal({})
+      expect(hidden_only.match('.env')).to_equal({ 'a/.env' })
+
+      -- always_show_dot_files = true: warmed bitmask without first_dot still
+      -- takes the fast path and includes hidden files.
+      local always = get_matcher(paths, { height = 3, always_show_dot_files = true })
+      expect(always.match('!')).to_equal({})
+      expect(always.match('')).to_equal({ '', '.root', 'a/.hidden' })
+      expect(always.match('')).to_equal({ '', '.root', 'a/.hidden' })
+
+      -- never_show_dot_files = true (alone and combined with always_show_dot_files):
+      -- matches score.c's empty-query precedence (`never_show_dot_files || !always_show_dot_files`).
+      for _, opts in ipairs({
+        { height = 3, never_show_dot_files = true },
+        { height = 3, always_show_dot_files = true, never_show_dot_files = true },
+      }) do
+        local fresh = get_matcher(paths, opts)
+        local never = get_matcher(paths, opts)
+        expect(never.match('!')).to_equal({})
+        expect(never.match('')).to_equal({ '', 'alpha', 'beta' })
+        expect(never.match('')).to_equal({ '', 'alpha', 'beta' })
+        expect(never.match('.root')).to_equal(fresh.match('.root'))
+      end
+    end
+  )
 end)
