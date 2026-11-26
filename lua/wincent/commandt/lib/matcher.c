@@ -11,8 +11,8 @@
 #include <stdbool.h> /* for bool */
 #include <stddef.h> /* for offsetof(), size_t */
 #include <stdint.h> /* for SIZE_MAX, UINT32_MAX, uint32_t, uint64_t */
-#include <stdlib.h> /* for posix_memalign(), qsort(), NULL */
-#include <string.h> /* for memchr(), memcpy(), strcpy(), strlen() */
+#include <stdlib.h> /* for free(), posix_memalign(), qsort(), NULL */
+#include <string.h> /* for memchr(), memcmp(), memcpy(), strlen() */
 
 #ifdef __APPLE__
 #include <dispatch/dispatch.h> /* for dispatch_semaphore_t and friends */
@@ -24,7 +24,7 @@
 #include "commandt.h" /* for active_list_t, haystack_t, matcher_t, scanner_t */
 #include "compare.h" /* for commandt_cmp_alpha(), commandt_cmp_score(), commandt_cmp_str() */
 #include "die.h" /* for die() */
-#include "heap.h" /* for HEAP_PEEK(), heap_entry_t, heap_free(), heap_insert(), heap_new(), heap_replace_top() */
+#include "heap.h" /* for HEAP_PEEK(), heap_destroy(), heap_entry_t, heap_insert(), heap_replace_top(), heap_t */
 #include "scanner.h" /* for scanner_count_snapshot() */
 #include "score.h" /* for HAYSTACK_BITMASK_COMPUTED, UNSET_HAYSTACK_BITMASK, UNSET_NEEDLE_BITMASK, UNSET_SCORE, commandt_haystack_bitmask_computed(), commandt_haystack_char_bit(), commandt_score_max_viable_length(), commandt_score_scratch_destroy(), commandt_score_scratch_init(), commandt_score_with_scratch(), score_scratch_t */
 #include "str.h" /* for str_t */
@@ -72,6 +72,7 @@ typedef struct {
     matcher_t *matcher;
     score_scratch_t *scratch;
     active_list_t *active;
+    heap_t *heap;
     _Atomic uint32_t *global_threshold_bits;
 
     // May need to temporarily override matcher as a result of smart_case.
@@ -149,13 +150,13 @@ static inline void signal_wait(signal_t *signal) {
 
 // A single pooled worker. `commandt_matcher_run()` publishes `args` while the
 // worker is parked (so no lock is needed), posts `go`, and later waits on
-// `done` before reading `result`. The semaphore posts/waits provide the
+// `done` before reading `heap`. The semaphore posts/waits provide the
 // release/acquire ordering that makes those writes visible across threads.
 typedef struct {
     // Pad each slot onto its own cache line to avoid false sharing between
-    // workers (and the main thread) as they write `args`/`result`.
+    // workers (and the main thread) as they write `args`/`heap`.
     _Alignas(CACHELINE) worker_args_t args;
-    heap_t *result;
+    heap_t heap;
     signal_t go;
     signal_t done;
     pthread_t thread;
@@ -189,16 +190,34 @@ _Static_assert(
         CACHELINE,
     "global_threshold_bits must not share a cache line with worker slots"
 );
+_Static_assert(
+    sizeof(pool_worker_t) % CACHELINE == 0,
+    "pool_worker_t slots must be cache-line sized to prevent false sharing"
+);
 
 // Forward declarations.
 static void active_list_grow(active_list_t *list, unsigned needed);
+static void aligned_heap_init(heap_t *heap, unsigned capacity);
 static uint32_t calculate_bitmask(const char *str, unsigned long length);
 static int cmp_alpha_p(const void *a, const void *b);
 static int cmp_score_p(const void *a, const void *b);
-static heap_t *get_matches(const worker_args_t *worker_args);
-static matcher_pool_t *pool_create(unsigned worker_count);
+static void get_matches(const worker_args_t *worker_args);
+static matcher_pool_t *pool_create(unsigned worker_count, unsigned limit);
 static void pool_destroy(matcher_pool_t *pool);
 static void *pool_worker_run(void *arg);
+
+static void aligned_heap_init(heap_t *heap, unsigned capacity) {
+    assert(capacity > 0);
+    size_t size = (size_t)capacity * sizeof(heap_entry_t);
+    heap_entry_t *entries = NULL;
+    int err = posix_memalign((void **)&entries, CACHELINE, size);
+    if (err != 0) {
+        die("posix_memalign() failed", err);
+    }
+    heap->count = 0;
+    heap->capacity = capacity;
+    heap->entries = entries;
+}
 
 static inline void active_list_init(active_list_t *list) {
     list->indices = NULL;
@@ -233,13 +252,13 @@ static void *pool_worker_run(void *arg) {
         if (atomic_load_explicit(&worker->pool->shutdown, memory_order_acquire)) {
             break;
         }
-        worker->result = get_matches(&worker->args);
+        get_matches(&worker->args);
         signal_post(&worker->done);
     }
     return NULL;
 }
 
-static matcher_pool_t *pool_create(unsigned worker_count) {
+static matcher_pool_t *pool_create(unsigned worker_count, unsigned limit) {
     size_t size =
         sizeof(matcher_pool_t) + (size_t)worker_count * sizeof(pool_worker_t);
 
@@ -258,7 +277,7 @@ static matcher_pool_t *pool_create(unsigned worker_count) {
     for (unsigned i = 0; i < worker_count; i++) {
         pool_worker_t *worker = &pool->workers[i];
         worker->pool = pool;
-        worker->result = NULL;
+        aligned_heap_init(&worker->heap, limit);
         commandt_score_scratch_init(&worker->scratch);
         active_list_init(&worker->active);
         worker->active_overflow = false;
@@ -287,6 +306,7 @@ static void pool_destroy(matcher_pool_t *pool) {
     }
     for (unsigned i = 0; i < pool->worker_count; i++) {
         pthread_join(pool->workers[i].thread, NULL);
+        heap_destroy(&pool->workers[i].heap);
         commandt_score_scratch_destroy(&pool->workers[i].scratch);
         active_list_destroy(&pool->workers[i].active);
         signal_destroy(&pool->workers[i].go);
@@ -349,13 +369,30 @@ matcher_t *commandt_matcher_new(
     matcher->needle_bitmask = UNSET_NEEDLE_BITMASK;
     matcher->last_needle = NULL;
     matcher->last_needle_length = 0;
+    matcher->needle_buf = NULL;
+    matcher->needle_buf_capacity = 0;
+    matcher->last_needle_buf = NULL;
+    matcher->last_needle_buf_capacity = 0;
 
     // Create the persistent worker pool once, here, rather than spawning and
     // joining threads on every `commandt_matcher_run()`. The main thread always
     // handles the final stripe itself, so the pool only needs `threads - 1`
     // background workers; a single-threaded matcher needs none.
     matcher->pool =
-        matcher->threads > 1 ? pool_create(matcher->threads - 1) : NULL;
+        matcher->threads > 1 ? pool_create(matcher->threads - 1, limit) : NULL;
+    aligned_heap_init(&matcher->main_heap, limit);
+    if (matcher->threads > 1) {
+        size_t matches_size =
+            (size_t)matcher->threads * limit * sizeof(heap_entry_t);
+        heap_entry_t *matches = NULL;
+        int err = posix_memalign((void **)&matches, CACHELINE, matches_size);
+        if (err != 0) {
+            die("posix_memalign() failed", err);
+        }
+        matcher->matches = matches;
+    } else {
+        matcher->matches = NULL;
+    }
     matcher->scratch = xmalloc(sizeof(score_scratch_t));
     commandt_score_scratch_init(matcher->scratch);
     active_list_init(&matcher->active);
@@ -370,13 +407,16 @@ void commandt_matcher_free(matcher_t *matcher) {
     // Note that we don't free the scanner here (the scanner's owner is
     // responsible for freeing it).
     pool_destroy(matcher->pool);
+    heap_destroy(&matcher->main_heap);
+    free(matcher->matches);
     active_list_destroy(&matcher->active);
     commandt_score_scratch_destroy(matcher->scratch);
     free(matcher->scratch);
     if (matcher->haystacks && matcher->haystacks_size) {
         xmunmap(matcher->haystacks, matcher->haystacks_size);
     }
-    free((void *)matcher->last_needle);
+    free(matcher->needle_buf);
+    free(matcher->last_needle_buf);
     free(matcher);
 }
 
@@ -396,8 +436,21 @@ result_t *commandt_matcher_run(matcher_t *matcher, const char *needle) {
     matcher->initialized = candidate_count;
 
     size_t needle_length = strlen(needle);
-    char *needle_copy = xmalloc(needle_length + 1);
-    strcpy(needle_copy, needle);
+    if (needle_length + 1 > matcher->needle_buf_capacity) {
+        size_t capacity =
+            matcher->needle_buf_capacity ? matcher->needle_buf_capacity : 64;
+        while (capacity < needle_length + 1) {
+            if (capacity > SIZE_MAX / 2) {
+                capacity = needle_length + 1;
+                break;
+            }
+            capacity *= 2;
+        }
+        matcher->needle_buf = xrealloc(matcher->needle_buf, capacity);
+        matcher->needle_buf_capacity = capacity;
+    }
+    char *needle_copy = matcher->needle_buf;
+    memcpy(needle_copy, needle, needle_length + 1);
 
     // Downcase needle if required.
     bool ignore_case = matcher->ignore_case;
@@ -442,20 +495,12 @@ result_t *commandt_matcher_run(matcher_t *matcher, const char *needle) {
     if (matcher->last_needle) {
         // Check whether current search extends previous search; if so, we can
         // skip all the non-matches from last time without looking at them.
-        bool is_extension = false;
-        if (needle_length >= matcher->last_needle_length) {
-            is_extension = true;
-            unsigned long index = 0;
-            while (index < matcher->last_needle_length) {
-                if (matcher->needle[index] != matcher->last_needle[index]) {
-                    is_extension = false;
-                    break;
-                }
-                index++;
-            }
-        }
+        bool is_extension = needle_length >= matcher->last_needle_length &&
+            (matcher->last_needle_length == 0 ||
+             memcmp(
+                 matcher->needle, matcher->last_needle, matcher->last_needle_length
+             ) == 0);
         if (!is_extension) {
-            free((void *)matcher->last_needle);
             matcher->last_needle = NULL;
             matcher->last_needle_length = 0;
             matcher->active_valid = false;
@@ -522,9 +567,6 @@ result_t *commandt_matcher_run(matcher_t *matcher, const char *needle) {
 
     // Get unsorted matches.
 
-    heap_entry_t *matches =
-        xmalloc((size_t)worker_count * limit * sizeof(heap_entry_t));
-
     // Wake `worker_count - 1` pooled background workers to process their stripes
     // in parallel, then process the final stripe on this (the calling) thread
     // while they run. Because `commandt_matcher_run()` is only ever called from
@@ -539,6 +581,7 @@ result_t *commandt_matcher_run(matcher_t *matcher, const char *needle) {
         worker->args.matcher = matcher;
         worker->args.scratch = &worker->scratch;
         worker->args.active = &worker->active;
+        worker->args.heap = &worker->heap;
         worker->args.global_threshold_bits = global_threshold_bits;
         worker->args.ignore_case = ignore_case;
         worker->args.sort_by_score = sort_by_score;
@@ -560,6 +603,7 @@ result_t *commandt_matcher_run(matcher_t *matcher, const char *needle) {
             .matcher = matcher,
             .scratch = matcher->scratch,
             .active = &matcher->active,
+            .heap = &matcher->main_heap,
             .global_threshold_bits = global_threshold_bits,
             .ignore_case = ignore_case,
             .sort_by_score = sort_by_score,
@@ -570,26 +614,40 @@ result_t *commandt_matcher_run(matcher_t *matcher, const char *needle) {
             .use_active = use_active,
             .record_active = record_active,
         };
-        heap_t *heap = get_matches(&main_args);
-        unsigned offset = matches_count;
-        matches_count += heap->count;
-        memcpy(
-            matches + offset, heap->entries, heap->count * sizeof(heap_entry_t)
-        );
-        heap_free(heap);
+        get_matches(&main_args);
     }
 
-    // Collect each background worker's heap once it signals completion.
-    for (unsigned i = 0; i + 1 < worker_count; i++) {
-        pool_worker_t *worker = &pool->workers[i];
-        signal_wait(&worker->done);
-        heap_t *heap = worker->result;
-        unsigned offset = matches_count;
-        matches_count += heap->count;
-        memcpy(
-            matches + offset, heap->entries, heap->count * sizeof(heap_entry_t)
-        );
-        heap_free(heap);
+    heap_entry_t *matches;
+    if (worker_count == 1) {
+        // Single-threaded run: sort the main heap's entries in place without
+        // copying into `matcher->matches`.
+        matches = matcher->main_heap.entries;
+        matches_count = matcher->main_heap.count;
+    } else {
+        matches = matcher->matches;
+        if (matcher->main_heap.count > 0) {
+            memcpy(
+                matches,
+                matcher->main_heap.entries,
+                matcher->main_heap.count * sizeof(heap_entry_t)
+            );
+            matches_count = matcher->main_heap.count;
+        }
+
+        // Collect each background worker's heap once it signals completion.
+        for (unsigned i = 0; i + 1 < worker_count; i++) {
+            pool_worker_t *worker = &pool->workers[i];
+            signal_wait(&worker->done);
+            heap_t *heap = &worker->heap;
+            if (heap->count > 0) {
+                memcpy(
+                    matches + matches_count,
+                    heap->entries,
+                    heap->count * sizeof(heap_entry_t)
+                );
+                matches_count += heap->count;
+            }
+        }
     }
 
     if (use_active) {
@@ -627,11 +685,13 @@ result_t *commandt_matcher_run(matcher_t *matcher, const char *needle) {
     }
 
     unsigned count = matches_count;
-    if (!sort_by_score) {
-        // Alphabetic order if search string is only "" or "."
-        qsort(matches, count, sizeof(heap_entry_t), cmp_alpha_p);
-    } else {
-        qsort(matches, count, sizeof(heap_entry_t), cmp_score_p);
+    if (count > 1) {
+        if (!sort_by_score) {
+            // Alphabetic order if search string is only "" or "."
+            qsort(matches, count, sizeof(heap_entry_t), cmp_alpha_p);
+        } else {
+            qsort(matches, count, sizeof(heap_entry_t), cmp_score_p);
+        }
     }
 
     result_t *results = xmalloc(sizeof(result_t));
@@ -645,11 +705,15 @@ result_t *commandt_matcher_run(matcher_t *matcher, const char *needle) {
         }
     }
 
-    free(matches);
-
-    // Save this state to potentially speed subsequent searches.
-    free((void *)matcher->last_needle);
-    matcher->last_needle = matcher->needle;
+    // Save this state to potentially speed subsequent searches by swapping the
+    // backing needle buffers rather than reallocating on every run.
+    char *tmp_buf = matcher->last_needle_buf;
+    size_t tmp_capacity = matcher->last_needle_buf_capacity;
+    matcher->last_needle_buf = matcher->needle_buf;
+    matcher->last_needle_buf_capacity = matcher->needle_buf_capacity;
+    matcher->needle_buf = tmp_buf;
+    matcher->needle_buf_capacity = tmp_capacity;
+    matcher->last_needle = matcher->last_needle_buf;
     matcher->last_needle_length = needle_length;
 
     return results;
@@ -1172,12 +1236,13 @@ static __attribute__((noinline)) void scan_empty(
     }
 }
 
-static heap_t *get_matches(const worker_args_t *worker_args) {
+static void get_matches(const worker_args_t *worker_args) {
     unsigned worker_count = worker_args->worker_count;
     unsigned worker_index = worker_args->worker_index;
     matcher_t *matcher = worker_args->matcher;
     score_scratch_t *scratch = worker_args->scratch;
     active_list_t *active = worker_args->active;
+    heap_t *heap = worker_args->heap;
     _Atomic uint32_t *global_threshold_bits = worker_args->global_threshold_bits;
     bool ignore_case = worker_args->ignore_case;
     bool sort_by_score = worker_args->sort_by_score;
@@ -1190,8 +1255,9 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
     unsigned limit = matcher->limit;
 
     assert(!global_threshold_bits || sort_by_score);
+    assert(heap->capacity == limit);
 
-    heap_t *heap = heap_new(limit);
+    heap->count = 0;
 
     // Effective pruning threshold: the maximum of this worker's full-heap root
     // score and the highest `global_threshold` observed from other workers.
@@ -1217,7 +1283,7 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
             heap,
             limit
         );
-        return heap;
+        return;
     }
 
     if (worker_args->use_active) {
@@ -1294,7 +1360,7 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
             );
         }
 
-        return heap;
+        return;
     }
 
     if (worker_args->record_active) {
@@ -1361,7 +1427,7 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
                             &max_viable_length,
                             global_threshold_bits
                         );
-                        return heap;
+                        return;
                     }
                     if (__builtin_expect(active_count == active_capacity, 0)) {
                         active_list_grow(active, active_count + 1);
@@ -1373,7 +1439,7 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
             }
         }
         active->count = active_count;
-        return heap;
+        return;
     }
 
     scan_chunks_unrecorded(
@@ -1398,6 +1464,4 @@ static heap_t *get_matches(const worker_args_t *worker_args) {
         &max_viable_length,
         global_threshold_bits
     );
-
-    return heap;
 }

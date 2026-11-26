@@ -23,18 +23,30 @@ static void heap_heapify(heap_t *heap, unsigned idx);
 static int heap_property(heap_t *heap, unsigned parent_idx, unsigned child_idx);
 static void heap_swap(heap_t *heap, unsigned a, unsigned b);
 
-heap_t *heap_new(unsigned capacity) {
-    heap_t *heap = xmalloc(sizeof(heap_t));
-
+void heap_init(heap_t *heap, unsigned capacity) {
     heap->capacity = capacity;
     heap->count = 0;
     heap->entries = xmalloc((size_t)capacity * sizeof(heap_entry_t));
+}
 
+void heap_destroy(heap_t *heap) {
+    free(heap->entries);
+    heap->entries = NULL;
+    heap->count = 0;
+    heap->capacity = 0;
+}
+
+heap_t *heap_new(unsigned capacity) {
+    heap_t *heap = xmalloc(sizeof(heap_t));
+    heap_init(heap, capacity);
     return heap;
 }
 
 void heap_free(heap_t *heap) {
-    free(heap->entries);
+    if (!heap) {
+        return;
+    }
+    heap_destroy(heap);
     free(heap);
 }
 

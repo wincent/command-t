@@ -25,7 +25,9 @@
 #include "str.h" /* for str_t */
 
 // Define short names for convenience, but all external symbols need prefixes.
+#define heap_destroy commandt_heap_destroy
 #define heap_free commandt_heap_free
+#define heap_init commandt_heap_init
 #define heap_insert commandt_heap_insert
 #define heap_new commandt_heap_new
 #define heap_replace_top commandt_heap_replace_top
@@ -44,9 +46,19 @@ typedef struct {
 #define HEAP_PEEK(heap) ((heap)->entries[0])
 
 /**
+ * Releases the entries buffer owned by `heap` without freeing `heap` itself.
+ */
+void heap_destroy(heap_t *heap);
+
+/**
  * Frees a previously created heap.
  */
 void heap_free(heap_t *heap);
+
+/**
+ * Initializes `heap` in place with storage for `capacity` entries.
+ */
+void heap_init(heap_t *heap, unsigned capacity);
 
 /**
  * Inserts `value` into `heap`.

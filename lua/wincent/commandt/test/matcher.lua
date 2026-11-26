@@ -1018,5 +1018,40 @@ describe('matcher.c', function()
         end
       end)
     end)
+
+    describe('reusable buffers and heaps', function()
+      it('grows and reuses needle buffers across empty, short, long, and shrinking queries', function()
+        local long_a = string.rep('a', 63) .. '/tail'
+        local long_b = string.rep('a', 64) .. 'b/tail'
+        local long_c = string.rep('a', 200) .. 'c/tail'
+        local long_upper = string.rep('A', 200) .. 'C/TAIL'
+        local paths = { long_a, long_b, long_c, long_upper, 'short/file' }
+
+        -- Exercise 0-run and 1-run matcher lifecycles so cleanup paths are hit under ASan.
+        get_matcher(paths)
+        expect(get_matcher(paths).match('short')).to_equal({ 'short/file' })
+
+        local matcher = get_matcher(paths, { ignore_spaces = true, smart_case = true, ignore_case = true })
+        local queries = {
+          '',
+          'short',
+          string.rep('a', 63),
+          string.rep('a', 64),
+          string.rep('a', 64) .. 'b',
+          string.rep('a', 150) .. '   ' .. string.rep('a', 50),
+          string.rep('a', 200) .. 'c',
+          string.rep('A', 200) .. 'C',
+          'short',
+          '',
+          'zzz',
+          string.rep('a', 200) .. 'c/tail',
+          's h o r t',
+        }
+        for _, query in ipairs(queries) do
+          local fresh = get_matcher(paths, { ignore_spaces = true, smart_case = true, ignore_case = true })
+          expect(matcher.match(query)).to_equal(fresh.match(query))
+        end
+      end)
+    end)
   end)
 end)

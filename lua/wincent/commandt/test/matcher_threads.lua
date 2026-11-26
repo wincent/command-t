@@ -391,4 +391,54 @@ describe('single-threaded versus pooled matchers', function()
       end
     end
   end)
+
+  it(
+    'reuses per-worker heaps and merge buffer cleanly across pooled, single-threaded, zero-match, and limit=1 runs',
+    function()
+      local paths = {}
+      for i = 1, 1400 do
+        paths[i] = string.format('dir%02d/item-%04d', i % 17, i)
+      end
+      -- Place unique and tied targets across distinct 64-candidate worker stripes.
+      paths[1] = 'solo/needle-only'
+      paths[65] = 'a-pair/match'
+      paths[129] = 'b-pair/match'
+      paths[193] = 'c-pair/match'
+      paths[257] = 'd-pair/match'
+      paths[321] = 'e-pair/match'
+
+      -- Exercise unused pooled matcher destruction (0 runs) under sanitizers.
+      get_matcher(paths, { height = 1, threads = 4 })
+      get_matcher(paths, { height = 5, threads = 8 })
+
+      local queries = {
+        '', -- pooled alphabetical (all workers populate heaps)
+        'no-such-match', -- pooled zero matches (all heaps must reset to 0)
+        'solo', -- pooled -> single match in worker 0 only
+        'solo/needle-only', -- single-threaded active narrowing (1 match)
+        'solo/needle-only-miss', -- single-threaded active narrowing (0 matches)
+        'pair/match', -- pooled again after single-threaded run (5 matches across stripes)
+        '.', -- pooled lone-dot alphabetical
+        'dir', -- pooled full-heap across all workers
+        'solo/needle', -- pooled -> 1 match
+        '', -- pooled alphabetical again
+      }
+
+      for _, height in ipairs({ 1, 5 }) do
+        local single = get_matcher(paths, { height = height, threads = 1 })
+        local two = get_matcher(paths, { height = height, threads = 2 })
+        local four = get_matcher(paths, { height = height, threads = 4 })
+        local eight = get_matcher(paths, { height = height, threads = 8 })
+
+        for _, query in ipairs(queries) do
+          local fresh = get_matcher(paths, { height = height, threads = 1 })
+          local expected = fresh.match(query)
+          expect(single.match(query)).to_equal(expected)
+          expect(two.match(query)).to_equal(expected)
+          expect(four.match(query)).to_equal(expected)
+          expect(eight.match(query)).to_equal(expected)
+        end
+      end
+    end
+  )
 end)

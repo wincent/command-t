@@ -10,6 +10,7 @@
 #include <stddef.h> /* for size_t */
 #include <stdint.h> /* for int32_t, uint32_t */
 
+#include "heap.h" /* for heap_entry_t, heap_t */
 #include "str.h" /* for str_t */
 
 // Sentinel values for haystack_t.first_dot.
@@ -229,11 +230,12 @@ typedef struct {
     unsigned threads;
 
     /**
-     * The matcher owns a normalized copy of the caller's needle. These fields
-     * provide the current query to `commandt_score()` and the workers. At the
-     * end of a run, `last_needle` takes ownership of the copy for incremental
-     * narrowing; `needle` aliases it until the next run. The retained copy is
-     * freed when invalidated, replaced, or when the matcher is freed.
+     * The matcher owns reusable buffers for normalizing the caller's needle and
+     * retaining the previous normalized needle for incremental narrowing.
+     * `needle` and `last_needle` are non-owning views into `needle_buf` and
+     * `last_needle_buf` (or `NULL` when no previous query is active). At the
+     * end of a run, the two backing buffers are swapped so `last_needle`
+     * retains the normalized query without copying or reallocating.
      */
     const char *needle;
     size_t needle_length;
@@ -241,6 +243,11 @@ typedef struct {
 
     const char *last_needle;
     size_t last_needle_length;
+
+    char *needle_buf;
+    size_t needle_buf_capacity;
+    char *last_needle_buf;
+    size_t last_needle_buf_capacity;
 
     /**
      * `haystacks` is a slab sized to the scanner's capacity; `haystacks_size` is
@@ -257,6 +264,19 @@ typedef struct {
      * background workers to pool).
      */
     matcher_pool_t *pool;
+
+    /**
+     * Reusable top-`limit` min-heap for the calling thread's stripe (background
+     * workers each own their own `heap_t` inside `pool_worker_t`).
+     */
+    heap_t main_heap;
+
+    /**
+     * Reusable merge buffer sized to `threads * limit` entries for collecting
+     * per-worker heaps before sorting on multi-threaded runs (`NULL` when
+     * `threads == 1`, where `main_heap.entries` is sorted directly).
+     */
+    heap_entry_t *matches;
 
     /**
      * Reusable scoring scratch for the calling thread's stripe (background
