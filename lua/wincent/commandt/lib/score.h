@@ -14,8 +14,9 @@
 #include "commandt.h" /* for haystack_t, matcher_t, score_scratch_t */
 #include "str.h" /* for str_t */
 
-// Needle masks use only bits 0..25, so bit 31 can track whether a candidate
-// mask has been computed without affecting the subset test.
+// Needle masks use bits 0..30; bit 31 is reserved for HAYSTACK_BITMASK_COMPUTED
+// so that a needle mask never equals UNSET_NEEDLE_BITMASK (UINT32_MAX) and
+// candidate masks can record completion without affecting the subset test.
 #define UNSET_HAYSTACK_BITMASK UINT32_C(0)
 #define UNSET_NEEDLE_BITMASK UINT32_MAX
 #define HAYSTACK_BITMASK_COMPUTED (UINT32_C(1) << 31)
@@ -24,11 +25,12 @@ static inline bool commandt_haystack_bitmask_computed(uint32_t bitmask) {
     return (bitmask & HAYSTACK_BITMASK_COMPUTED) != 0;
 }
 
-// Map a candidate byte into one of 32 lossy buckets. Uppercase and lowercase
-// ASCII letters differ by 32 and therefore share a bucket. Non-letters may
-// collide with letters, producing harmless false positives in the prefilter.
-// Masking the index makes the 32-bit shift defined while compiling to the same
-// wrapping scalar shift used by the historical scorer.
+// Map a byte into one of 32 lossy buckets. Uppercase and lowercase ASCII
+// letters differ by 32 and therefore share a bucket without downcasing.
+// Distinct bytes congruent modulo 32 collide, producing harmless false
+// positives in the prefilter. Masking the index makes the 32-bit shift defined
+// while compiling to the same wrapping scalar shift used by the historical
+// scorer.
 static inline uint32_t commandt_haystack_char_bit(unsigned char c) {
     unsigned index = ((unsigned)c - (unsigned)'a') & 31u;
     return UINT32_C(1) << index;

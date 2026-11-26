@@ -38,14 +38,9 @@ unsigned commandt_test_allocation_count(void) {
 static uint32_t test_needle_bitmask(const char *needle, size_t length) {
     uint32_t mask = 0;
     for (size_t i = 0; i < length; i++) {
-        unsigned char c = (unsigned char)needle[i];
-        if (c >= 'a' && c <= 'z') {
-            mask |= UINT32_C(1) << (c - 'a');
-        } else if (c >= 'A' && c <= 'Z') {
-            mask |= UINT32_C(1) << (c - 'A');
-        }
+        mask |= commandt_haystack_char_bit((unsigned char)needle[i]);
     }
-    return mask;
+    return mask & ~HAYSTACK_BITMASK_COMPUTED;
 }
 
 // Test-only FFI adapter. Each call starts with fresh candidate state and disables

@@ -10,7 +10,7 @@
 #include <stdatomic.h> /* for atomic_bool, atomic_compare_exchange_weak_explicit(), atomic_init(), atomic_load_explicit(), atomic_store_explicit() */
 #include <stdbool.h> /* for bool */
 #include <stddef.h> /* for offsetof(), size_t */
-#include <stdint.h> /* for SIZE_MAX, UINT32_C, UINT32_MAX, uint32_t, uint64_t */
+#include <stdint.h> /* for SIZE_MAX, UINT32_MAX, uint32_t, uint64_t */
 #include <stdlib.h> /* for posix_memalign(), qsort(), NULL */
 #include <string.h> /* for memchr(), memcpy(), strcpy(), strlen() */
 
@@ -26,7 +26,7 @@
 #include "die.h" /* for die() */
 #include "heap.h" /* for HEAP_PEEK(), heap_entry_t, heap_free(), heap_insert(), heap_new(), heap_replace_top() */
 #include "scanner.h" /* for scanner_count_snapshot() */
-#include "score.h" /* for commandt_haystack_bitmask_computed(), commandt_score_max_viable_length(), commandt_score_scratch_destroy(), commandt_score_scratch_init(), commandt_score_with_scratch(), score_scratch_t */
+#include "score.h" /* for HAYSTACK_BITMASK_COMPUTED, UNSET_HAYSTACK_BITMASK, UNSET_NEEDLE_BITMASK, UNSET_SCORE, commandt_haystack_bitmask_computed(), commandt_haystack_char_bit(), commandt_score_max_viable_length(), commandt_score_scratch_destroy(), commandt_score_scratch_init(), commandt_score_with_scratch(), score_scratch_t */
 #include "str.h" /* for str_t */
 #include "xmalloc.h" /* for xmalloc(), xrealloc() */
 #include "xmap.h" /* for xmap(), xmunmap() */
@@ -663,14 +663,9 @@ void commandt_result_free(result_t *result) {
 static uint32_t calculate_bitmask(const char *str, unsigned long length) {
     uint32_t mask = 0;
     for (unsigned long i = 0; i < length; i++) {
-        unsigned char c = (unsigned char)str[i];
-        if (c >= 'a' && c <= 'z') {
-            mask |= UINT32_C(1) << (c - 'a');
-        } else if (c >= 'A' && c <= 'Z') {
-            mask |= UINT32_C(1) << (c - 'A');
-        }
+        mask |= commandt_haystack_char_bit((unsigned char)str[i]);
     }
-    return mask;
+    return mask & ~HAYSTACK_BITMASK_COMPUTED;
 }
 
 /**
@@ -765,9 +760,9 @@ static inline __attribute__((always_inline)) bool evaluate_candidate(
     assert(needle_length > 0);
 
     // Run the bitmask prefilter before length pruning: `bitmask` sits in L1
-    // alongside `score` and `length`, so candidates missing a required letter
-    // are permanently marked `0.0f` for subsequent query extensions without
-    // touching `scanner->candidates`.
+    // alongside `score` and `length`, so candidates missing a required
+    // character bucket are permanently marked `0.0f` for subsequent query
+    // extensions without touching `scanner->candidates`.
     if (needle_bitmask != 0) {
         uint32_t bitmask = haystack->bitmask;
         if (commandt_haystack_bitmask_computed(bitmask) &&

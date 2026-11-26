@@ -921,5 +921,102 @@ describe('matcher.c', function()
         end)
       end)
     end)
+
+    describe('bitmask prefiltering', function()
+      it('matches and rejects queries containing "_", digits, "/", ".", and "-" when cold and warmed', function()
+        local paths = {
+          'foo_bar',
+          'foobar',
+          'v2/release',
+          'v/release',
+          'a/b-c.d',
+          'a-b',
+          'a.b',
+          '0123456789',
+        }
+        local cases = {
+          { '_', { 'foo_bar' } },
+          { 'foo_bar', { 'foo_bar' } },
+          { '2', { 'v2/release', '0123456789' } },
+          { 'v2', { 'v2/release' } },
+          { '09', { '0123456789' } },
+          { '/', { 'a/b-c.d', 'v/release', 'v2/release' } },
+          { 'a/b', { 'a/b-c.d' } },
+          { '-', { 'a-b', 'a/b-c.d' } },
+          { 'a-b', { 'a-b' } },
+          { '.', { 'a.b', 'a/b-c.d' } },
+          { 'a.b', { 'a.b' } },
+          { 'c.d', { 'a/b-c.d' } },
+          { 'b-c.d', { 'a/b-c.d' } },
+          { 'v2/release', { 'v2/release' } },
+          { 'foo_baz', {} },
+          { 'v3', {} },
+          { 'x-y', {} },
+        }
+
+        local warmed = get_matcher(paths)
+        warmed.match('')
+
+        for _, case in ipairs(cases) do
+          local query, expected = case[1], case[2]
+          local cold = get_matcher(paths)
+          expect(cold.match(query)).to_equal(expected)
+          expect(warmed.match(query)).to_equal(expected)
+        end
+
+        -- Verify query extensions across non-letter characters on a warmed matcher.
+        expect(warmed.match('foo')).to_equal({ 'foobar', 'foo_bar' })
+        expect(warmed.match('foo_')).to_equal({ 'foo_bar' })
+        expect(warmed.match('foo_b')).to_equal({ 'foo_bar' })
+        expect(warmed.match('a')).to_equal({ 'a-b', 'a.b', 'a/b-c.d', 'foobar', 'foo_bar', 'v/release', 'v2/release' })
+        expect(warmed.match('a/')).to_equal({ 'a/b-c.d' })
+        expect(warmed.match('a/b-c.d')).to_equal({ 'a/b-c.d' })
+      end)
+
+      it('handles bytes hashing to bit 31 ("@", "`", and literal " ") when cold and warmed', function()
+        local paths = { 'user@host', 'foo`bar', 'foo bar', 'plain' }
+        local opts = { ignore_spaces = false }
+        local cases = {
+          { '@', { 'user@host' } },
+          { '`', { 'foo`bar' } },
+          { ' ', { 'foo bar' } },
+          { 'user@host', { 'user@host' } },
+          { 'foo`bar', { 'foo`bar' } },
+          { 'foo bar', { 'foo bar' } },
+          { '@@', {} },
+          { '@`', {} },
+        }
+
+        local warmed = get_matcher(paths, opts)
+        warmed.match('')
+
+        for _, case in ipairs(cases) do
+          local query, expected = case[1], case[2]
+          local cold = get_matcher(paths, opts)
+          expect(cold.match(query)).to_equal(expected)
+          expect(warmed.match(query)).to_equal(expected)
+        end
+
+        -- A query hitting all 32 buckets (a..z plus [ \ ] ^ _ @) must not
+        -- collide with UNSET_NEEDLE_BITMASK and must still match accurately.
+        local all_buckets = 'abcdefghijklmnopqrstuvwxyz[\\]^_@'
+        local missing_underscore = 'abcdefghijklmnopqrstuvwxyz[\\]^@'
+        local bucket_matcher = get_matcher({ all_buckets, missing_underscore }, opts)
+        bucket_matcher.match('')
+        expect(bucket_matcher.match(all_buckets)).to_equal({ all_buckets })
+      end)
+
+      it('matches uppercase candidates against lowercase queries after warming bitmasks without downcasing', function()
+        local upper = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+        local lower = 'abcdefghijklmnopqrstuvwxyz'
+        local matcher = get_matcher({ upper, '0123456789' })
+        matcher.match('')
+        expect(matcher.match(lower)).to_equal({ upper })
+        for i = 1, #lower do
+          local ch = lower:sub(i, i)
+          expect(matcher.match(ch)).to_equal({ upper })
+        end
+      end)
+    end)
   end)
 end)

@@ -882,8 +882,7 @@ static __attribute__((noinline)) bool reverse_prescan_cold(
     unsigned char fold_mask = ascii_fold_mask(ignore_case, target);
     while (haystack_idx >= needle_idx) {
         char c = haystack_p[haystack_idx];
-        char lower = downcase(c);
-        mask |= commandt_haystack_char_bit((unsigned char)lower);
+        mask |= commandt_haystack_char_bit((unsigned char)c);
 
         if (((unsigned char)c | fold_mask) == target) {
             rightmost_match_p[needle_idx] = (uint32_t)haystack_idx;
@@ -903,8 +902,7 @@ static __attribute__((noinline)) bool reverse_prescan_cold(
     }
     // In case we broke out of the loop early, compute rest of mask.
     for (size_t i = 0; i <= haystack_idx; i++) {
-        char lower = downcase(haystack_p[i]);
-        mask |= commandt_haystack_char_bit((unsigned char)lower);
+        mask |= commandt_haystack_char_bit((unsigned char)haystack_p[i]);
     }
     haystack->bitmask = mask;
     return found_needle;
@@ -915,8 +913,7 @@ static __attribute__((noinline)) void compute_haystack_bitmask(
 ) {
     uint32_t mask = HAYSTACK_BITMASK_COMPUTED;
     for (size_t i = 0; i < haystack_len; i++) {
-        char lower = downcase(haystack_p[i]);
-        mask |= commandt_haystack_char_bit((unsigned char)lower);
+        mask |= commandt_haystack_char_bit((unsigned char)haystack_p[i]);
     }
     haystack->bitmask = mask;
 }
@@ -930,8 +927,7 @@ static __attribute__((noinline)) ssize_t compute_haystack_bitmask_and_first_dot(
     ssize_t first_dot = NO_FORBIDDEN_DOT;
     for (size_t i = 0; i < haystack_len; i++) {
         char c = haystack_p[i];
-        char lower = downcase(c);
-        mask |= commandt_haystack_char_bit((unsigned char)lower);
+        mask |= commandt_haystack_char_bit((unsigned char)c);
         if (first_dot < 0 && c == '.' && (i == 0 || haystack_p[i - 1] == '/')) {
             first_dot = (ssize_t)i;
         }
@@ -1047,8 +1043,7 @@ static __attribute__((noinline)) float score_single_char_cold(
 
     for (size_t j = 0; j < haystack_len; j++) {
         char c = haystack_p[j];
-        char lower = downcase(c);
-        mask |= commandt_haystack_char_bit((unsigned char)lower);
+        mask |= commandt_haystack_char_bit((unsigned char)c);
 
         if (first_dot < 0 && c == '.' && (j == 0 || haystack_p[j - 1] == '/')) {
             first_dot = (ssize_t)j;
