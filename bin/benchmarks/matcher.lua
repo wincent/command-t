@@ -6,15 +6,23 @@
 local ffi = require('ffi')
 
 local pwd = os.getenv('PWD')
-local lua_directory = pwd .. '/' .. debug.getinfo(1).source:match('@?(.*/)') .. '../../lua'
+local source_directory = debug.getinfo(1).source:match('@?(.*/)') or ''
+local lua_directory = (source_directory:sub(1, 1) == '/' and source_directory or (pwd .. '/' .. source_directory))
+  .. '../../lua'
 
 package.path = lua_directory .. '/?.lua;' .. package.path
 package.path = lua_directory .. '/?/init.lua;' .. package.path
 
 local benchmark = require('wincent.commandt.private.benchmark')
-local matcher_new = require('wincent.commandt.private.lib.matcher_new')
-local matcher_run = require('wincent.commandt.private.lib.matcher_run')
-local scanner_new_copy = require('wincent.commandt.private.lib.scanner_new_copy')
+
+local target_worktree = os.getenv('COMMANDT_BENCHMARK_WORKTREE')
+if target_worktree and target_worktree ~= '' then
+  package.path = target_worktree .. '/lua/?.lua;' .. target_worktree .. '/lua/?/init.lua;' .. package.path
+end
+
+local matcher_new
+local matcher_run
+local scanner_new_copy
 
 local options = {
   threads = tonumber(os.getenv('THREADS')),
@@ -27,9 +35,12 @@ local options = {
 benchmark({
   config = 'wincent.commandt.benchmark.configs.matcher',
 
-  log = 'wincent.commandt.benchmark.logs.matcher',
-
   setup = function(config)
+    if not matcher_new then
+      matcher_new = require('wincent.commandt.private.lib.matcher_new')
+      matcher_run = require('wincent.commandt.private.lib.matcher_run')
+      scanner_new_copy = require('wincent.commandt.private.lib.scanner_new_copy')
+    end
     local scanner = scanner_new_copy(config.paths)
     local matcher = matcher_new(scanner, options)
     return { matcher, scanner }

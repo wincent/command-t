@@ -4,17 +4,22 @@
 -- SPDX-License-Identifier: BSD-2-Clause
 
 local pwd = os.getenv('PWD')
-local lua_directory = pwd .. '/' .. debug.getinfo(1).source:match('@?(.*/)') .. '../../lua'
+local source_directory = debug.getinfo(1).source:match('@?(.*/)') or ''
+local lua_directory = (source_directory:sub(1, 1) == '/' and source_directory or (pwd .. '/' .. source_directory))
+  .. '../../lua'
 
 package.path = lua_directory .. '/?.lua;' .. package.path
 package.path = lua_directory .. '/?/init.lua;' .. package.path
 
 local benchmark = require('wincent.commandt.private.benchmark')
 
+local target_worktree = os.getenv('COMMANDT_BENCHMARK_WORKTREE')
+if target_worktree and target_worktree ~= '' then
+  package.path = target_worktree .. '/lua/?.lua;' .. target_worktree .. '/lua/?/init.lua;' .. package.path
+end
+
 benchmark({
   config = 'wincent.commandt.benchmark.configs.scanner',
-
-  log = 'wincent.commandt.benchmark.logs.scanner',
 
   setup = function(config)
     collectgarbage()
