@@ -5,17 +5,19 @@
 
 REPO_ROOT="${BASH_SOURCE%/*}/.."
 
-# Must `cd` to root in order for `stylua.toml` to get picked up.
-cd "$REPO_ROOT"
+# Run from the root so the formatters pick up the repository configuration.
+cd "$REPO_ROOT" || exit 1
 
 EXIT=0
 
 stylua --check . || EXIT=1
 
-npx -y dprint@0.51.1 check "**/*.md" "**/*.jsonc" || EXIT=1
+if command -v dprint > /dev/null 2>&1; then
+  dprint check || EXIT=1
+else
+  npx -y dprint@0.64.0 check || EXIT=1
+fi
 
-set -o pipefail
+find lua -type f -iname '*.[ch]' -exec clang-format --dry-run --Werror {} + || EXIT=1
 
-find . -iname '*.[ch]' | xargs clang-format --dry-run || EXIT=1
-
-exit $EXIT
+exit "$EXIT"

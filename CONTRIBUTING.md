@@ -4,6 +4,12 @@ Patches are welcome via the usual mechanisms (pull requests, email, posting to t
 
 For more details, see the "command-t-development" section in [the documentation](https://github.com/wincent/command-t/blob/main/doc/command-t.txt).
 
+## Local CI checks
+
+Run `bin/ci` before pushing as a quick smoke test. It runs (roughly[^roughly]) the same checks as [the GitHub workflows](.github/workflows).
+
+[^roughly]: Be aware that CI versions may not match local machine versions. `bin/ci` runs UBSan but not AddressSanitizer job, because the latter is a bit painful on macOS.
+
 # Releasing
 
 1. Update "command-t-history" section in `doc/command-t.txt`.

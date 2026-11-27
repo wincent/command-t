@@ -1,0 +1,50 @@
+#!/bin/bash
+#
+# SPDX-FileCopyrightText: Copyright 2026-present Greg Hurrell and contributors.
+# SPDX-License-Identifier: BSD-2-Clause
+
+set -u
+
+cd "${BASH_SOURCE%/*}/.." || exit 1
+
+STATUS=0
+
+check() {
+  local label=$1
+  shift
+  printf '\n==> %s\n' "$label"
+  if "$@"; then
+    return 0
+  fi
+  printf 'FAILED: %s\n' "$label" >&2
+  STATUS=1
+  return 1
+}
+
+# Run the stress tests against the build in this checkout, not an A/B worktree.
+benchmark=(env CI=true TIMES=1 BASE= HEAD= COMMANDT_BENCHMARK_WORKER= COMMANDT_BENCHMARK_WORKTREE=)
+
+test_build() {
+  local mode=$1 debug=$2
+
+  if check "Build ($mode)" make build DEBUG="$debug" PROFILE=; then
+    check "Unit tests ($mode)" bin/test
+    check "Matcher stress test ($mode)" "${benchmark[@]}" bin/benchmarks/matcher.lua
+    check "Scanner stress test ($mode)" "${benchmark[@]}" bin/benchmarks/scanner.lua
+  fi
+}
+
+check "Formatting" bin/check-format
+check "SPDX headers" bin/check-spdx
+
+test_build debug 1
+
+if check "Build (UBSan)" make build DEBUG=1 PROFILE= \
+  CFLAGS='-fsanitize=undefined -fno-sanitize-recover=undefined'; then
+  check "Unit tests (UBSan)" env UBSAN_OPTIONS='halt_on_error=1:print_stacktrace=1' bin/test
+fi
+
+# Build release last so it remains available after the checks.
+test_build release ""
+
+exit "$STATUS"
