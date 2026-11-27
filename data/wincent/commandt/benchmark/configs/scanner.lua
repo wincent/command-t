@@ -3,8 +3,6 @@
 
 local mocks = require('wincent.commandt.private.mocks')
 
-local times = 100
-
 local function skip_in_ci()
   return os.getenv('CI')
 end
@@ -22,7 +20,7 @@ return {
           end,
         }
       end,
-      times = times * 100, -- Scanner is too fast (misleadingly fast).
+      times = 10000, -- Scanner is too fast (misleadingly fast).
       stub = function()
         -- Note this is all a bit fake because the real scanner would burn some
         -- unknown amount of cycles actually asking Vim for these, and in a
@@ -216,7 +214,7 @@ return {
     {
       name = 'file',
       source = 'wincent.commandt.private.scanners.file',
-      times = times,
+      times = 15,
     },
     {
       name = 'fd',
@@ -243,7 +241,7 @@ return {
       unstub = function()
         mocks.vim(false)
       end,
-      times = times,
+      times = 5,
       skip = skip_in_ci,
     },
     {
@@ -271,7 +269,7 @@ return {
       unstub = function()
         mocks.vim(false)
       end,
-      times = times,
+      times = 5,
     },
     {
       name = 'git',
@@ -299,7 +297,7 @@ return {
       unstub = function()
         mocks.vim(false)
       end,
-      times = times,
+      times = 5,
     },
     {
       name = 'rg',
@@ -322,13 +320,13 @@ return {
       unstub = function()
         mocks.vim(false)
       end,
-      times = times,
+      times = 5,
       skip = skip_in_ci,
     },
     {
       name = 'watchman',
       source = 'wincent.commandt.private.scanners.watchman',
-      times = times,
+      times = 20,
       skip = skip_in_ci,
       stub = function()
         mocks.vim({
